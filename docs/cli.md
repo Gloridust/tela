@@ -210,7 +210,7 @@ tela render \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
   --prompt @swap_prompt.txt -o swap.mp4
 
-# 1b. Ref2VA Character Swap with Temporal Attention Redistribution (--temporal-align redistribute; works with any LoRA)
+# 1b. Ref2VA / Motion Transfer v2.0 with Temporal Attention Redistribution (--temporal-align redistribute; recommended for LoRAs)
 tela render \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark off \
@@ -219,12 +219,12 @@ tela render \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
   --prompt @swap_prompt.txt -o swap_aligned.mp4
 
-# 1c. Spatial-Masked Redistribution (keep motion/background outside mask, attenuate guide copy inside mask)
+# 1c. Spatial-Masked Redistribution (keep motion/background outside mask, soften guide copy inside subject mask)
 tela render \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark off \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
-  --temporal-align redistribute:mass=0.8:strength=2:cap=10:inside-mass=0.02 \
+  --temporal-align redistribute:mass=0.8:strength=2:cap=10:inside-mass=0.35 \
   --temporal-align-mask subject_mask.mp4 \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
   --prompt @swap_prompt.txt -o swap_masked.mp4
@@ -674,7 +674,7 @@ Render flags (`--checkpoint`, `--preset`, `--quant`, `--crf`, `--pix-fmt`, `--vi
 | Colliding keyframe indices (`--first-frame` + `--pins 0`, `--last-frame` + `--pins <last>`, duplicate `--pins`) | Rejected upfront | Use disjoint frame indices across `--first-frame`, `--last-frame`, and `--pins` |
 | `--controlnet` + windowed render, `--step-cache`, `--reuse`, `--ref-cache`, `--ref-tokens pcrg`, CodecOPSD `:ref` LoRA, `--canvas`/`--facefix`, `--capture-hessians`, or two-stage `--latent-upscaler` | Rejected upfront | Render single-pass with caches off |
 | `--latent-upscaler` split (`:<S1>+<S2>`) + `--upscaler`, `--remake`, `--facefix`, `--controlnet`, `--spectral`, `--dub`, `--denoise < 1.0`, `--stop-after-step`, `--resume-step`, or `--window-frames > 0` | Rejected upfront (split *allows* partial `--audio START-END` and `--dwd-adapter`) | Use `:denoise=<d>` refine or upscale-only when windowing; omit conflicting flags |
-| `--temporal-align` + missing or `:prompt` `<Video 1>`, `--spectral`, `--facefix`, `--latent-upscaler` RefVSR mode, or `--temporal-align clock` with windowed shorter / `:w<spec>`-excluded `<Video 1>`; `--temporal-align-mask` without `redistribute` or `:inside-mass` without `--temporal-align-mask` | Rejected upfront | Pass a non-`:prompt` `<Video 1>`, pair `--temporal-align-mask` with `--temporal-align redistribute`, or disable conflicting flags |
+| `--temporal-align` + missing or `:prompt` `<Video 1>`, `--spectral`, `--facefix`, `--latent-upscaler` RefVSR mode, `--save-request` (with `redistribute`), or `--temporal-align clock` with windowed shorter / `:w<spec>`-excluded `<Video 1>`; `--temporal-align-mask` without `redistribute` or `:inside-mass` without `--temporal-align-mask` | Rejected upfront | Pass a non-`:prompt` `<Video 1>`, pair `--temporal-align-mask` with `--temporal-align redistribute`, or disable conflicting flags |
 
 *Additional automatic guards:* `--guides <list.txt>` rejects `--ref <video>`; `--ref-tokens codec` requires the CodecOPSD `:ref` LoRA; `:fold` LoRAs and DWD overlays require INT8/BF16 base checkpoints (`:branch` on INT4/NVFP4); windowed renders auto-disable `--ref-cache` and `--step-cache` (`[tela:perf] event=windowed_cache_disable`).
 
@@ -730,8 +730,8 @@ python3 tools/calibrate_plato_key.py \
 | `--spectral [off\|on\|speed][:<delta>[:<min_scale>]\|:<schedule>]` | `off` | Coarse-to-fine DCT diffusion (bare `--spectral` = `on`; `delta` in `(0, 0.25]`; `speed` also shrinks dense refs on coarse steps when `>= 10%` of tokens). Supports `lcm`, `euler`, `piflow`, `res_multistep`, `dpmpp_2m`. Rejected with `--window-frames`, `--remake`, `--temporal-align`, `--dub`, `--extend`, `--guidance` stages, `--slg`, `--diff-diffusion on`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step` |
 | `--first-frame <path>`, `--last-frame <path>` | off | Opening (`0`) / closing (`frames - 1`) keyframe images, center-cropped to canvas aspect; requires video (`--frames >= 5`); combines with `--ref`, `--remake`, and non-colliding `--pins` |
 | `--remake <on\|off>` | `off` (`on` in `viggle-remake`) | Enable Viggle Remake pipeline (text-only 2 fps Qwen3-VL, 1:1 cover-cropped guide unless `:Xmp`, held clean target audio); requires explicit `--checkpoint` |
-| `--temporal-align <off\|clock\|redistribute[:...]>` | `off` | Align `<Video 1>` temporally onto the generated video timeline (`on` aliases `redistribute`, HTTP accepts JSON `true`/`false`). `redistribute[:mass=<0..4>][:strength=<0..1e6>][:cap=<0..100>][:window=<0..60>][:inside-mass=<0..4>]` (defaults `mass=0.8`, `strength=2`, `cap=10`, `window=0.2` s, `inside-mass=0.02`) works with **any LoRA**: keeps native H3 RoPE, penalizes off-time `<Video 1>` attention quadratically, and preserves reference attention mass via exact per-head LSE shift (uses exact dense BF16 attention with CUDA Graph ON; disables Spark/qkv-chunk/reuse/step-cache). `clock` aligns `<Video 1>` RoPE onto the target timeline (`0%` overhead; for clock-aligned LoRAs). Requires a non-`:prompt` `<Video 1>`; rejected with `--spectral`, `--facefix`, and `--latent-upscaler` RefVSR mode (`clock` also rejects windowed shorter or `:w<spec>`-excluded `<Video 1>`) |
-| `--temporal-align-mask <path>[:invert\|:grow=<px>\|:feather=<px>]` | — | Optional spatial/spatiotemporal mask PNG/MP4 for `--temporal-align redistribute` (same modifiers as `--mask`; white = inside subject region receiving `:inside-mass`, default `0.02`; black = outside receiving `:mass`, default `0.8`; soft masks interpolate linearly). Requires `--temporal-align redistribute` (or `on`) |
+| `--temporal-align <off\|clock\|redistribute[:...]>` | `off` | Align `<Video 1>` temporally onto the generated video timeline (`on` aliases `redistribute`, HTTP accepts JSON `true`/`false`). **`redistribute` (recommended for Ref2VA and LoRAs — including LoRAs trained without guide latents such as Motion Transfer v2.0)** accepts `[:mass=<0..4>][:strength=<0..1e6>][:cap=<0..100>][:window=<0..60>][:inside-mass=<0..4>]` (defaults `mass=0.8`, `strength=2`, `cap=10`, `window=0.2` s; recommended `:inside-mass=0.35` for face/subject masks, fallback `0.02` for hard exclusion masks): keeps native H3 RoPE, penalizes off-time `<Video 1>` attention quadratically, and preserves reference attention mass via exact per-head LSE shift (exact dense BF16 attention with CUDA Graph ON; disables Spark/qkv-chunk/reuse/step-cache). `clock` shifts `<Video 1>` RoPE onto the target timeline (`0%` overhead) and is **diagnostic / base-model or explicitly clock-aligned LoRA only** — do not use `clock` with LoRAs trained on native H3 RoPE. Requires a non-`:prompt` `<Video 1>`; rejected with `--spectral`, `--facefix`, `--latent-upscaler` RefVSR mode, and `--save-request` (for `redistribute`) (`clock` also rejects windowed shorter or `:w<spec>`-excluded `<Video 1>`) |
+| `--temporal-align-mask <path>[:invert\|:grow=<px>\|:feather=<px>]` | — | Optional spatial/spatiotemporal mask PNG/MP4 for `--temporal-align redistribute` (same modifiers as `--mask`; white = inside subject region receiving `:inside-mass`, recommend `0.35` for subject/face masks, code fallback `0.02` for hard exclusion; black = outside receiving `:mass`, default `0.8`; soft masks interpolate linearly). Requires `--temporal-align redistribute` (or `on`) |
 | `--pins <csv>` | empty | Pin each raw `--ref` image to output frame indices (`none`/`off`/`-`/`x` leaves an image unpinned); combines with `--first-frame`/`--last-frame` when disjoint |
 | `--keyframe-until <float>` | `0.0` (`0.9` in `viggle-remake`) | Drop pinned keyframes on steps where `sigma < keyframe-until` |
 | `--stop-after-step <k>` | off | Early-stop a single-pass H3 render at step `k` (`1..steps-1`) and dump step-k `x0` + stepped `audio_state` to `-o <path.safetensors>` (implies `--decode=off` unless `--stop-preview` is set) |
