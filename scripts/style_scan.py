@@ -137,9 +137,30 @@ CANONICAL_MODEL_FILENAME_DENYLIST: dict[str, str] = {
     "pipeline_upscale.h": "pipeline/upscale.h",
     "pipeline_upscale.cpp": "pipeline/upscale.cpp",
 }
+CANONICAL_SERVE_FILENAME_DENYLIST: dict[str, str] = {
+    "async_server.h": "reactor.h",
+    "async_server.cpp": "reactor.cpp",
+    "stats_history.h": "history.h",
+    "stats_history.cpp": "history.cpp",
+}
 ALLOWED_MODEL_SUBDIRS: frozenset[str] = frozenset({"kernels", "pipeline"})
 SLOP_FILENAME_RE = re.compile(r"_(?:helpers?|utils?|misc)\.(?:h|hpp|cuh|cpp|cc|cu|c)$", re.IGNORECASE)
 COMMON_STUTTER_RE = re.compile(r"_common\.[^.]+$", re.IGNORECASE)
+HOST_SPLIT_FILENAME_RE = re.compile(r"_(?:host|core|cuda)$", re.IGNORECASE)
+CUDA_IFDEF_HEADER_RE = re.compile(
+    r"^\s*#\s*(?:ifn?def|if|elif)\b[^\n]*\b(?:TELA|SEPPIA)_HAS_CUDA\b"
+)
+CUDA_IFDEF_BANNED_HEADER_PREFIXES: tuple[str, ...] = (
+    "src/spec/",
+    "src/models/common/",
+    "src/serve/",
+    "src/text/",
+    "src/plan/",
+)
+CALLBACK_BAG_TYPE_RE = re.compile(r"\b(?:struct|class)\s+([A-Za-z_]\w*)\b[^{;]*\{")
+CALLBACK_BAG_ACCESS_RE = re.compile(r"^(?:\s*(?:public|private|protected)\s*:\s*)+")
+CALLBACK_BAG_FIELD_RE = re.compile(r"^\s*(?:mutable\s+)?std::function\s*<")
+CALLBACK_BAG_DECL_NAME_RE = re.compile(r"^[A-Za-z_]\w*(?:\s*\[[^\]]*\])?$")
 SHARED_FAMILY_STEM_RE = re.compile(
     r"^(?:h3|ideogram4|seedvr2|relayvsr|qwen3vl|wan(?:[^a-z]|$))",
     re.IGNORECASE,
@@ -159,6 +180,22 @@ LARGE_FILE_ADVISORY_CUDA = 1500
 SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
+HOST_SPLIT_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
+    "src/core/capacity_host.cpp",
+    "src/core/capacity_host.h",
+    "src/core/safetensors_cuda.cpp",
+    "src/core/safetensors_cuda.h",
+    "src/core/spill_file_cuda.cpp",
+    "src/core/spill_file_cuda.h",
+    "src/engine/families_stub_host.cpp",
+    "src/engine/probe_host.cpp",
+    "src/gpu/profile_host.cpp",
+})
+CALLBACK_BAG_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
+    ("src/models/h3/cache.h", "Encoders"),
+    ("src/serve/protocol.h", "FileReadOps"),
+    ("src/serve/router.h", "RenderBackend"),
+})
 
 JAVA_SLOP_NAME_RE = re.compile(
     r"(?:Manager|Controller|Coercer|Policy|PolicyConfig|Base|Desc|Machine|"
@@ -192,7 +229,114 @@ def check_canonical_filename(rel: str, pfx: str = "") -> dict | None:
                 "rule": "canonical_filename",
                 "detail": f"non-canonical model family filename '{parts[3]}' (use '{replacement}')",
             }
+    if len(parts) == 3 and parts[0:2] == ("src", "serve"):
+        replacement = CANONICAL_SERVE_FILENAME_DENYLIST.get(parts[2])
+        if replacement:
+            return {
+                "line": 1,
+                "rule": "canonical_filename",
+                "detail": f"non-canonical serve filename '{parts[2]}' (use '{replacement}')",
+            }
     return None
+
+
+def _is_owned_std_function_field(stmt: str) -> bool:
+    s = CALLBACK_BAG_ACCESS_RE.sub("", stmt).strip()
+    m = CALLBACK_BAG_FIELD_RE.match(s)
+    if not m:
+        return False
+    lt = m.end() - 1
+    close_end = _skip_balanced(s, lt, "<", ">")
+    if close_end <= lt or close_end > len(s) or s[close_end - 1] != ">":
+        return False
+    tail = s[close_end:].strip()
+    if not tail or tail[0] in ("&", "*"):
+        return False
+    decl_head = re.split(r"[={]", tail, maxsplit=1)[0].strip()
+    return bool(CALLBACK_BAG_DECL_NAME_RE.match(decl_head))
+
+
+def _count_owned_std_function_fields(body: str) -> int:
+    owned = 0
+    buf: list[str] = []
+    depth_paren = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "(":
+            depth_paren += 1
+            buf.append(ch)
+            i += 1
+        elif ch == ")":
+            if depth_paren > 0:
+                depth_paren -= 1
+            buf.append(ch)
+            i += 1
+        elif ch == "{":
+            end_brace = _skip_balanced(body, i, "{", "}")
+            if depth_paren == 0:
+                prefix = "".join(buf)
+                if _is_owned_std_function_field(prefix):
+                    buf.append("{}")
+                else:
+                    buf.clear()
+            else:
+                buf.append("{}")
+            i = end_brace if end_brace > i else i + 1
+        elif ch == ";" and depth_paren == 0:
+            if _is_owned_std_function_field("".join(buf)):
+                owned += 1
+            buf.clear()
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    return owned
+
+
+def check_wave4b_anti_slop(
+    rel: str,
+    text: str,
+    lines: list[str],
+    pfx: str = "",
+    seen_callback_bags: set[tuple[str, str]] | None = None,
+) -> list[dict]:
+    trimmed = _norm_rel(rel, pfx)
+    hits: list[dict] = []
+    if trimmed.startswith(CUDA_IFDEF_BANNED_HEADER_PREFIXES) and trimmed.endswith((".h", ".hpp")):
+        for idx, line in enumerate(lines, 1):
+            if CUDA_IFDEF_HEADER_RE.match(line):
+                hits.append({
+                    "line": idx,
+                    "rule": "cuda_ifdef_in_shared_header",
+                    "detail": f"#ifdef TELA_HAS_CUDA/SEPPIA_HAS_CUDA banned in shared header '{trimmed}'",
+                })
+    if trimmed.startswith("src/") and "std::function" in text:
+        stripped = _strip_comments_and_strings(text)
+        starts = _line_starts(stripped)
+        n = len(stripped)
+        for m in CALLBACK_BAG_TYPE_RE.finditer(stripped):
+            brace = m.end() - 1
+            end_brace = _skip_balanced(stripped, brace, "{", "}")
+            if end_brace > n or end_brace <= brace or stripped[end_brace - 1] != "}":
+                continue
+            body = stripped[brace + 1 : end_brace - 1]
+            owned_fn_fields = _count_owned_std_function_fields(body)
+            if owned_fn_fields >= 3:
+                type_name = m.group(1)
+                if seen_callback_bags is not None:
+                    seen_callback_bags.add((trimmed, type_name))
+                if (trimmed, type_name) not in CALLBACK_BAG_ALLOWLIST:
+                    hits.append({
+                        "line": _offset_to_line(starts, m.start()),
+                        "rule": "callback_bag_struct",
+                        "detail": (
+                            f"type '{type_name}' has {owned_fn_fields} owned std::function fields; "
+                            "use a Sans-I/O stepper or small virtual interface instead"
+                        ),
+                    })
+    return hits
 
 
 def check_src_guardrails(rel: str, pfx: str = "") -> list[dict]:
@@ -201,6 +345,15 @@ def check_src_guardrails(rel: str, pfx: str = "") -> list[dict]:
     fn_hit = check_canonical_filename(trimmed)
     if fn_hit is not None:
         hits.append(fn_hit)
+
+    if trimmed.startswith(("src/", "tests/")):
+        p_check = PurePosixPath(trimmed)
+        if HOST_SPLIT_FILENAME_RE.search(p_check.stem) and trimmed not in HOST_SPLIT_FILENAME_ALLOWLIST:
+            hits.append({
+                "line": 1,
+                "rule": "host_split_filename",
+                "detail": f"banned fake split filename '{p_check.name}' (*_host/*_core/*_cuda prohibited)",
+            })
 
     if not trimmed.startswith("src/"):
         return hits
@@ -2065,6 +2218,7 @@ def scan_repo(
     prod_cpp_texts: dict[str, str] = {}
     candidate_assets: list[str] = []
     seen_src_files: set[str] = set()
+    seen_callback_bags: set[tuple[str, str]] = set()
     large_files: list[dict] = []
     two_space_files = 0
     four_space_files = 0
@@ -2115,6 +2269,7 @@ def scan_repo(
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
             hits.extend(check_src_guardrails(rel, pfx))
             hits.extend(check_java_slop_names(rel, text, pfx))
+            hits.extend(check_wave4b_anti_slop(rel, text, lines, pfx, seen_callback_bags))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):
@@ -2159,6 +2314,7 @@ def scan_repo(
             ("SLOP_FILENAME_ALLOWLIST", SLOP_FILENAME_ALLOWLIST),
             ("SHARED_FAMILY_FILENAME_ALLOWLIST", SHARED_FAMILY_FILENAME_ALLOWLIST),
             ("CANONICAL_FILENAME_ALLOWLIST", CANONICAL_FILENAME_ALLOWLIST),
+            ("HOST_SPLIT_FILENAME_ALLOWLIST", HOST_SPLIT_FILENAME_ALLOWLIST),
         ):
             for entry_rel in sorted(entries):
                 if entry_rel not in seen_src_files:
@@ -2168,9 +2324,22 @@ def scan_repo(
                         "rule": "stale_allowlist",
                         "detail": f"missing/deleted file listed in {allowlist_name}; remove stale entry",
                     })
+        for entry_rel, type_name in sorted(CALLBACK_BAG_ALLOWLIST):
+            if (entry_rel, type_name) not in seen_callback_bags:
+                full_rel = f"{pfx}{entry_rel}"
+                stale_by_file[full_rel].append({
+                    "line": 1,
+                    "rule": "stale_allowlist",
+                    "detail": f"retired callback bag '{type_name}' listed in CALLBACK_BAG_ALLOWLIST; remove stale entry",
+                })
         for full_rel, shs in sorted(stale_by_file.items()):
             sl_stale = classify_slice(full_rel, slices) or "2_models_nn"
-            slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
+            existing = next((e for e in slice_files[sl_stale] if e["file"] == full_rel), None)
+            if existing is not None:
+                existing["hits"].extend(shs)
+                existing["hit_count"] = len(existing["hits"])
+            else:
+                slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
 
     if enable_ctest_labels:
         for rel_file, hit in check_ctest_labels(root, pfx, changed):
