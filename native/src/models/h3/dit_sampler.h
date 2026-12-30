@@ -69,7 +69,7 @@ struct ContextWindow {
   std::vector<__nv_bfloat16> text;
   PinSpan pin_video;
   PinSpan pin_audio;
-  TemporalAlignData temporal_align;
+  TemporalAlign temporal_align;
 };
 
 plan::Settings windowed_attention(plan::Settings attention) noexcept;

@@ -62,6 +62,6 @@ struct QkPrepArgs {
   int head_dim = 128;
 };
 
-void prepare_qk(const QkPrepArgs& args, cudaStream_t stream);
+void norm_rope_qk(const QkPrepArgs& args, cudaStream_t stream);
 
 }

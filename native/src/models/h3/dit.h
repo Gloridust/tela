@@ -90,19 +90,16 @@ struct TemporalAlignSpec {
 struct TemporalAlignLayout {
   std::vector<std::int32_t> query_bin;
   std::vector<std::int32_t> key_bin;
+  std::vector<float> mass_log2;
   std::array<attn::Span, attn::k_max_redistribute_spans> key_spans{};
   int key_span_count = 0;
 
   bool active() const noexcept { return !query_bin.empty() && !key_bin.empty() && key_span_count > 0; }
 };
 
-struct TemporalAlignData {
+struct TemporalAlign {
   TemporalAlignSpec spec;
   std::vector<float> penalty_log2;
-  std::vector<float> mass_log2;
-  std::vector<float> mass_log2_no_kf;
-  std::vector<float> mass_log2_uncond;
-  std::vector<float> mass_log2_uncond_no_kf;
   int query_bins = 0;
   int key_bins = 0;
   float default_mass_log2 = 0.f;
@@ -114,7 +111,8 @@ struct TemporalAlignData {
 
   bool is_redistribute() const noexcept { return spec.is_redistribute() && cond.active(); }
   bool has_mass_map() const noexcept {
-    return !mass_log2.empty() || !mass_log2_no_kf.empty() || !mass_log2_uncond.empty() || !mass_log2_uncond_no_kf.empty();
+    return !cond.mass_log2.empty() || !no_kf.mass_log2.empty() || !uncond.mass_log2.empty() ||
+           !uncond_no_kf.mass_log2.empty();
   }
 };
 
@@ -156,7 +154,7 @@ struct Request {
   std::vector<float> control_latent;
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
-  TemporalAlignData temporal_align;
+  TemporalAlign temporal_align;
 
   bool has_cfg() const noexcept { return cfg_scale > 1.0f && !text_uncond.empty() && layout_uncond.rows > 0; }
   bool use_no_kf_layout(float sigma) const noexcept {

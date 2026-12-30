@@ -195,7 +195,7 @@ OracleMetrics verify_redistribute_oracle(const RedistributeOracleInput& in, cons
   return {rel_l2, max_abs};
 }
 
-void test_prepare_qk_oracle(cudaStream_t stream) {
+void test_norm_rope_qk_oracle(cudaStream_t stream) {
   Rng rng(42u);
   constexpr int q_rows = 137;
   constexpr int k_rows = 91;
@@ -233,7 +233,7 @@ void test_prepare_qk_oracle(cudaStream_t stream) {
   embed::build_rope(d_pos.ptr, q_rows, d_inv.ptr, d_rope.ptr, stream);
   const std::vector<__nv_bfloat16> rope = d_rope.download(stream);
 
-  attn::prepare_qk(
+  attn::norm_rope_qk(
       {.q = d_qkv.ptr,
        .k = d_qkv.ptr + inner,
        .q_norm = d_qn.ptr,
@@ -249,7 +249,7 @@ void test_prepare_qk_oracle(cudaStream_t stream) {
        .head_dim = k_dim},
       stream);
   const std::vector<__nv_bfloat16> got = d_qkv.download(stream);
-  check_all_finite(got, "prepare_qk", q_rows, stride, stride);
+  check_all_finite(got, "norm_rope_qk", q_rows, stride, stride);
 
   auto check_part = [&](int offset, int limit, const std::vector<__nv_bfloat16>& norm_w, const char* tag) {
     double err_sq = 0.0, ref_sq = 0.0, max_abs = 0.0;
@@ -299,18 +299,18 @@ void test_prepare_qk_oracle(cudaStream_t stream) {
             std::string(tag) + ": rel_l2=" + std::to_string(rel) + " max_abs=" + std::to_string(max_abs));
   };
 
-  check_part(0, q_rows, q_norm, "prepare_qk(Q)");
-  check_part(inner, k_rows, k_norm, "prepare_qk(K)");
+  check_part(0, q_rows, q_norm, "norm_rope_qk(Q)");
+  check_part(inner, k_rows, k_norm, "norm_rope_qk(K)");
   for (int r = 0; r < q_rows; ++r) {
     const std::size_t base = std::size_t(r) * stride + std::size_t(2 * inner);
     for (int d = 0; d < inner; ++d) {
       require(__bfloat162float(got[base + d]) == __bfloat162float(qkv_orig[base + d]),
-              "prepare_qk must leave V untouched");
+              "norm_rope_qk must leave V untouched");
     }
   }
 
   require(error_of([&] {
-            attn::prepare_qk({.q = d_qkv.ptr,
+            attn::norm_rope_qk({.q = d_qkv.ptr,
                               .k = d_qkv.ptr,
                               .q_norm = d_qn.ptr,
                               .k_norm = d_kn.ptr,
@@ -320,9 +320,9 @@ void test_prepare_qk_oracle(cudaStream_t stream) {
                               .heads = heads},
                              stream);
           }).find("overlap") != std::string::npos,
-          "prepare_qk rejects overlapping q and k");
+          "norm_rope_qk rejects overlapping q and k");
   require(error_of([&] {
-            attn::prepare_qk({.q = d_qkv.ptr,
+            attn::norm_rope_qk({.q = d_qkv.ptr,
                               .k = d_qkv.ptr + inner,
                               .q_norm = d_qn.ptr,
                               .k_norm = d_kn.ptr,
@@ -333,9 +333,9 @@ void test_prepare_qk_oracle(cudaStream_t stream) {
                               .heads = heads},
                              stream);
           }).find("eps") != std::string::npos,
-          "prepare_qk rejects negative eps");
+          "norm_rope_qk rejects negative eps");
   require(error_of([&] {
-            attn::prepare_qk({.q = d_qkv.ptr,
+            attn::norm_rope_qk({.q = d_qkv.ptr,
                               .k = d_qkv.ptr + inner,
                               .q_norm = d_qn.ptr,
                               .k_norm = d_kn.ptr,
@@ -344,7 +344,7 @@ void test_prepare_qk_oracle(cudaStream_t stream) {
                               .heads = heads},
                              stream);
           }).find("non-negative") != std::string::npos,
-          "prepare_qk rejects negative row counts");
+          "norm_rope_qk rejects negative row counts");
 }
 
 void run_case(const char* label, int q_rows, int kv_rows, int q_heads, int kv_heads, bool packed_qkv,
@@ -712,7 +712,7 @@ int main() {
   return test_gpu::run("kernels_temporal_align", [] {
     if (tela::kernels::device_cc() < 80) throw check::Skip{"requires sm_80+ for BF16 MMA"};
     auto stream = gpu::Stream::create(false, true);
-    test_prepare_qk_oracle(stream);
+    test_norm_rope_qk_oracle(stream);
     test_redistribute_cases(stream);
   });
 }

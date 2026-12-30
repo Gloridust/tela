@@ -108,8 +108,8 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
 
 void init_text_tables(Model& model, int n_text, cudaStream_t stream);
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
-attn::RedistributePlan bind_temporal_align(const Buffers& b, const TemporalAlignData& ta,
-                                           const TemporalAlignLayout& lay, const std::vector<float>& mass_log2,
+attn::RedistributePlan bind_temporal_align(const Buffers& b, const TemporalAlign& ta,
+                                           const TemporalAlignLayout& lay,
                                            std::int32_t* q_dst, std::int32_t* k_dst, float* m_dst,
                                            cudaStream_t stream);
 

@@ -40,7 +40,7 @@ struct PackedWindow {
   std::vector<float> cond_video;
   std::vector<float> cond_audio;
   std::vector<__nv_bfloat16> text;
-  model::TemporalAlignData temporal_align;
+  model::TemporalAlign temporal_align;
 };
 
 struct WindowPackContext {
@@ -135,13 +135,13 @@ layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prom
 
 double latent_frame_time_s(int global_latent_t) noexcept;
 
-std::vector<float> build_temporal_penalty_log2(int video_begin, int video_len, int guide_begin, int guide_len,
-                                               const model::TemporalAlignSpec& spec);
+std::vector<float> make_temporal_penalty_log2(int video_begin, int video_len, int guide_begin, int guide_len,
+                                              const model::TemporalAlignSpec& spec);
 
-model::TemporalAlignLayout build_temporal_align_layout(const layout::Layout& layout,
-                                                       std::span<const std::int32_t> guide0_raw_frames, int video_t);
+model::TemporalAlignLayout make_temporal_align_layout(const layout::Layout& layout,
+                                                      std::span<const std::int32_t> guide0_raw_frames, int video_t);
 
-std::vector<float> build_temporal_mass_log2(const layout::Layout& layout, std::span<const float> patch_mask,
-                                            float outside_mass, float inside_mass);
+std::vector<float> make_temporal_mass_log2(const layout::Layout& layout, std::span<const float> patch_mask,
+                                           float outside_mass, float inside_mass);
 
 }

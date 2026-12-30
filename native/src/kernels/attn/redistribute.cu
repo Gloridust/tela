@@ -34,7 +34,7 @@ using namespace tela::attn::ptx;
 
 __device__ __forceinline__ std::uint32_t swiz128(int r, int c) { return swizzle_xor8(r, c, k_row_bytes); }
 
-__device__ __forceinline__ void compute_qk_bf16(std::uint32_t k_smem, const std::uint32_t (&qa)[k_iters][4],
+__device__ __forceinline__ void dot_qk_bf16(std::uint32_t k_smem, const std::uint32_t (&qa)[k_iters][4],
                                                 int k_key_in_16, int k_chunk_half, float (&s)[8][4]) {
 #pragma unroll
   for (int nt = 0; nt < 8; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
@@ -118,7 +118,7 @@ __device__ __forceinline__ void accumulate_pass1_tile(std::uint32_t k_smem, cons
                                                       const float* pen_row0, const float* pen_row1, float (&m_raw)[2],
                                                       float (&l_raw)[2], float (&m_bias)[2], float (&l_bias)[2]) {
   float s[8][4];
-  compute_qk_bf16(k_smem, qa, k_key_in_16, k_chunk_half, s);
+  dot_qk_bf16(k_smem, qa, k_key_in_16, k_chunk_half, s);
 #pragma unroll
   for (int nt = 0; nt < 8; ++nt) {
     s[nt][0] *= scale_log2;
@@ -371,7 +371,7 @@ __global__ void __launch_bounds__(k_threads, 2)
     cp_commit();
 
     float s[8][4];
-    compute_qk_bf16(base + std::uint32_t(sk * k_half_bytes), qa, k_key_in_16, k_chunk_half, s);
+    dot_qk_bf16(base + std::uint32_t(sk * k_half_bytes), qa, k_key_in_16, k_chunk_half, s);
 
     const int k0 = t * k_tile;
     const bool has_tail = (k0 + k_tile > a.kv_rows);

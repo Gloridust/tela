@@ -511,11 +511,10 @@ void refine_window_prompts(Model& model, const Request& base, std::span<const Co
   ctx.refiner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-void apply_window_temporal_align(Buffers& b, const TemporalAlignData& ta, cudaStream_t stream) {
+void apply_window_temporal_align(Buffers& b, const TemporalAlign& ta, cudaStream_t stream) {
   if (ta.is_redistribute()) {
     if (!ta.penalty_log2.empty() && b.ta_penalty_log2) detail::upload(b.ta_penalty_log2, ta.penalty_log2, stream);
-    b.ta_plan = detail::bind_temporal_align(b, ta, ta.cond, ta.mass_log2, b.ta_query_bin, b.ta_key_bin, b.ta_mass_log2,
-                                            stream);
+    b.ta_plan = detail::bind_temporal_align(b, ta, ta.cond, b.ta_query_bin, b.ta_key_bin, b.ta_mass_log2, stream);
   } else {
     b.ta_plan = {};
   }
@@ -1255,8 +1254,8 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
   if (out.temporal_align.is_redistribute()) {
     out.temporal_align.partial_window_coverage = !all_win_ta;
     if (out.temporal_align.penalty_log2.size() < max_ta_pen) out.temporal_align.penalty_log2.resize(max_ta_pen, 0.f);
-    if (any_ta_mass && out.temporal_align.mass_log2.empty())
-      out.temporal_align.mass_log2.assign(std::size_t(out.layout.rows), out.temporal_align.default_mass_log2);
+    if (any_ta_mass && out.temporal_align.cond.mass_log2.empty())
+      out.temporal_align.cond.mass_log2.assign(std::size_t(out.layout.rows), out.temporal_align.default_mass_log2);
   }
   for (std::size_t i = 0; i < windows.size(); ++i) {
     if (i == best || same_layout_plan(windows[i].layout, out.layout)) continue;

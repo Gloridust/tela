@@ -2378,7 +2378,7 @@ int main() {
             engine::pack_windows(encoded_long_mask, long_inputs, settings_red_win, long_plan, false);
         check::require(red_windows.windows.size() >= 2 && red_windows.windows[0].temporal_align.is_redistribute() &&
                            red_windows.windows[1].temporal_align.is_redistribute(),
-                       "windowed redistribute builds TemporalAlignData for every window");
+                       "windowed redistribute builds TemporalAlign for every window");
         const auto& w0_ta = red_windows.windows[0].temporal_align;
         const auto& w1_ta = red_windows.windows[1].temporal_align;
         // Global timestamps: diagonal (q==k) on window 1 has dt == 0 => penalty == 0, while window 1 frame 0 vs 1
@@ -2390,8 +2390,8 @@ int main() {
         const auto w1_vseg = find_seg(red_windows.windows[1].layout, Kind::video);
         const int w1_r0 = red_windows.windows[1].layout.engine_row[std::size_t(w1_vseg.begin)];
         const int w1_r1 = red_windows.windows[1].layout.engine_row[std::size_t(w1_vseg.begin + 1)];
-        check::require(std::fabs(w1_ta.mass_log2[std::size_t(w1_r0)] - std::log2(0.02f)) < 1e-5f &&
-                           std::fabs(w1_ta.mass_log2[std::size_t(w1_r1)] - std::log2(0.8f)) < 1e-5f,
+        check::require(std::fabs(w1_ta.cond.mass_log2[std::size_t(w1_r0)] - std::log2(0.02f)) < 1e-5f &&
+                           std::fabs(w1_ta.cond.mass_log2[std::size_t(w1_r1)] - std::log2(0.8f)) < 1e-5f,
                        "windowed redistribute slices temporal_align_mask to each window's video tokens");
       }
 
@@ -2407,7 +2407,7 @@ int main() {
         model::TemporalAlignSpec sp{};
         sp.mode = model::TemporalAlignMode::redistribute;
         sp.strength = 2.0f, sp.cap = 10.0f, sp.window_s = 0.2f;
-        const std::vector<float> pen = engine::build_temporal_penalty_log2(0, 7, 0, 7, sp);
+        const std::vector<float> pen = engine::make_temporal_penalty_log2(0, 7, 0, 7, sp);
         constexpr double k_log2_e = 1.44269504088896340736;
         check::require(pen.size() == 49 && pen[0] == 0.f && pen[1] == 0.f,
                        "penalty is 0 within window_s=0.2s (dt=0.104s)");
@@ -2417,7 +2417,7 @@ int main() {
         check::require(std::fabs(double(pen[6]) - want_0_6) < 1e-5,
                        "quadratic penalty matches exact double formula converted to log2");
         sp.strength = 0.f;
-        check::require(engine::build_temporal_penalty_log2(0, 7, 0, 7, sp).empty(),
+        check::require(engine::make_temporal_penalty_log2(0, 7, 0, 7, sp).empty(),
                        "strength=0 produces empty penalty_log2 (Pass 1 skip)");
 
         engine::PackSettings settings_red = settings_off;
@@ -2445,10 +2445,10 @@ int main() {
         const int vr0 = req_red.layout.engine_row[std::size_t(vseg.begin)];
         const int vr1 = req_red.layout.engine_row[std::size_t(vseg.begin + 1)];
         const int vr2 = req_red.layout.engine_row[std::size_t(vseg.begin + 2)];
-        check::require(std::isinf(req_red.temporal_align.mass_log2[std::size_t(vr0)]) &&
-                           req_red.temporal_align.mass_log2[std::size_t(vr0)] < 0.f &&
-                           std::fabs(req_red.temporal_align.mass_log2[std::size_t(vr1)] - std::log2(0.4f)) < 1e-5f &&
-                           std::fabs(req_red.temporal_align.mass_log2[std::size_t(vr2)] - std::log2(0.8f)) < 1e-5f,
+        check::require(std::isinf(req_red.temporal_align.cond.mass_log2[std::size_t(vr0)]) &&
+                           req_red.temporal_align.cond.mass_log2[std::size_t(vr0)] < 0.f &&
+                           std::fabs(req_red.temporal_align.cond.mass_log2[std::size_t(vr1)] - std::log2(0.4f)) < 1e-5f &&
+                           std::fabs(req_red.temporal_align.cond.mass_log2[std::size_t(vr2)] - std::log2(0.8f)) < 1e-5f,
                        "temporal_align_mask maps 1.0->-inf, 0.5->log2(0.4), 0.0->log2(0.8)");
 
         // PCRG split guide (Kind::cond + Kind::ref_img) => 2 disjoint spans covering every kept guide token
@@ -2481,11 +2481,11 @@ int main() {
         check::require(req_cfg_red.temporal_align.cond.active() && req_cfg_red.temporal_align.no_kf.active() &&
                            req_cfg_red.temporal_align.uncond.active() &&
                            req_cfg_red.temporal_align.uncond_no_kf.active() &&
-                           req_cfg_red.temporal_align.mass_log2_no_kf.size() ==
+                           req_cfg_red.temporal_align.no_kf.mass_log2.size() ==
                                std::size_t(req_cfg_red.layout_no_kf.rows) &&
-                           req_cfg_red.temporal_align.mass_log2_uncond.size() ==
+                           req_cfg_red.temporal_align.uncond.mass_log2.size() ==
                                std::size_t(req_cfg_red.layout_uncond.rows) &&
-                           req_cfg_red.temporal_align.mass_log2_uncond_no_kf.size() ==
+                           req_cfg_red.temporal_align.uncond_no_kf.mass_log2.size() ==
                                std::size_t(req_cfg_red.layout_uncond_no_kf.rows),
                        "redistribute builds cond/no_kf/uncond/uncond_no_kf layouts and mass maps");
 
@@ -2500,9 +2500,9 @@ int main() {
               {.begin = 0, .end = 4, .kind = Kind::video, .t = 2, .h = 1, .w = 2, .is_sparse = false});
           std::vector<std::int32_t> frag_raw(k_rows, -1);
           for (int run = 0; run < 11; ++run) frag_raw[std::size_t(5 + run * 3)] = run % 2;
-          const model::TemporalAlignLayout merged = engine::build_temporal_align_layout(frag_lay, frag_raw, 2);
+          const model::TemporalAlignLayout merged = engine::make_temporal_align_layout(frag_lay, frag_raw, 2);
           check::require(merged.key_span_count == attn::k_max_redistribute_spans,
-                         "build_temporal_align_layout merges >8 guide runs down to k_max_redistribute_spans");
+                         "make_temporal_align_layout merges >8 guide runs down to k_max_redistribute_spans");
           for (int s = 1; s < merged.key_span_count; ++s) {
             check::require(merged.key_spans[std::size_t(s - 1)].end < merged.key_spans[std::size_t(s)].begin,
                            "merged key_spans remain strictly sorted and disjoint");

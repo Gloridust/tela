@@ -420,7 +420,7 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
     TELA_CHECK(rows.active_rows == at.layout->rows,
                "temporal-align redistribute requires full active rows (reuse and ref-cache must be disabled)");
     perf::Range nvtx_attn("attention");
-    attn::prepare_qk(
+    attn::norm_rope_qk(
         {.q = qkv_full.data,
          .k = qkv_full.data + k_inner,
          .q_norm = block.q_norm,

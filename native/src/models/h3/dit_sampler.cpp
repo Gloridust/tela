@@ -156,15 +156,15 @@ void rebind_layout(Model& model, const plan::Settings& attention, const layout::
   plan::begin(attention, lay.plan, k_plan_dims, res, state, stream);
 }
 
-attn::RedistributePlan bind_temporal_align(const Buffers& b, const TemporalAlignData& ta,
-                                           const TemporalAlignLayout& lay, const std::vector<float>& mass_log2,
+attn::RedistributePlan bind_temporal_align(const Buffers& b, const TemporalAlign& ta,
+                                           const TemporalAlignLayout& lay,
                                            std::int32_t* q_dst, std::int32_t* k_dst, float* m_dst,
                                            cudaStream_t stream) {
   if (!ta.spec.is_redistribute() || !lay.active() || q_dst == nullptr || k_dst == nullptr) return {};
   upload(q_dst, lay.query_bin, stream);
   upload(k_dst, lay.key_bin, stream);
-  const bool use_mass = (m_dst != nullptr && !mass_log2.empty());
-  if (use_mass) upload(m_dst, mass_log2, stream);
+  const bool use_mass = (m_dst != nullptr && !lay.mass_log2.empty());
+  if (use_mass) upload(m_dst, lay.mass_log2, stream);
   attn::RedistributePlan plan{};
   plan.query_bin = q_dst;
   plan.key_bin = k_dst;
@@ -512,9 +512,7 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   if (request.temporal_align.is_redistribute()) {
     const bool no_kf = cfg.req.use_no_kf_layout(request.sigmas.front());
     const TemporalAlignLayout& u_ta = no_kf ? request.temporal_align.uncond_no_kf : request.temporal_align.uncond;
-    const std::vector<float>& u_mass =
-        no_kf ? request.temporal_align.mass_log2_uncond_no_kf : request.temporal_align.mass_log2_uncond;
-    cfg.ta_plan = detail::bind_temporal_align(model.buffers, request.temporal_align, u_ta, u_mass, cfg.ta_query_bin,
+    cfg.ta_plan = detail::bind_temporal_align(model.buffers, request.temporal_align, u_ta, cfg.ta_query_bin,
                                               cfg.ta_key_bin, cfg.ta_mass_log2, stream);
   } else {
     cfg.ta_plan = {};
@@ -543,12 +541,11 @@ void upload_request_inputs(Model& model, const Request& request, cudaStream_t st
   upload(b.cond_audio, request.cond_audio, stream);
   if (b.control_latent != nullptr) upload(b.control_latent, request.control_latent, stream);
   if (request.temporal_align.is_redistribute()) {
-    const TemporalAlignData& ta = request.temporal_align;
+    const TemporalAlign& ta = request.temporal_align;
     if (!ta.penalty_log2.empty() && b.ta_penalty_log2 != nullptr) upload(b.ta_penalty_log2, ta.penalty_log2, stream);
     const bool no_kf = !request.sigmas.empty() && request.use_no_kf_layout(request.sigmas.front());
     const TemporalAlignLayout& lay = no_kf ? ta.no_kf : ta.cond;
-    const std::vector<float>& mass = no_kf ? ta.mass_log2_no_kf : ta.mass_log2;
-    b.ta_plan = detail::bind_temporal_align(b, ta, lay, mass, b.ta_query_bin, b.ta_key_bin, b.ta_mass_log2, stream);
+    b.ta_plan = detail::bind_temporal_align(b, ta, lay, b.ta_query_bin, b.ta_key_bin, b.ta_mass_log2, stream);
   } else {
     b.ta_plan = {};
   }
@@ -872,7 +869,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   bool all_redistribute = false;
   if (request != nullptr && request->temporal_align.is_redistribute() &&
       !request->temporal_align.partial_window_coverage && request->extra_layouts.empty()) {
-    const TemporalAlignData& ta = request->temporal_align;
+    const TemporalAlign& ta = request->temporal_align;
     all_redistribute = (request->layout_no_kf.rows == 0 || ta.no_kf.active()) &&
                        (!s.has_cfg ||
                         (ta.uncond.active() && (request->layout_uncond_no_kf.rows == 0 || ta.uncond_no_kf.active())));
@@ -1447,15 +1444,12 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         rebind(cfg.req.active_layout(ev.sigma), cfg.rope, cfg.plan, cfg.plan_state);
       rebind(request.active_layout(ev.sigma), b.rope, model.plan, b.plan_state);
       if (request.temporal_align.is_redistribute()) {
-        const TemporalAlignData& ta = request.temporal_align;
-        b.ta_plan = detail::bind_temporal_align(b, ta, cur_no_kf ? ta.no_kf : ta.cond,
-                                                cur_no_kf ? ta.mass_log2_no_kf : ta.mass_log2, b.ta_query_bin,
-                                                b.ta_key_bin, b.ta_mass_log2, stream);
+        const TemporalAlign& ta = request.temporal_align;
+        b.ta_plan = detail::bind_temporal_align(b, ta, cur_no_kf ? ta.no_kf : ta.cond, b.ta_query_bin, b.ta_key_bin,
+                                                b.ta_mass_log2, stream);
         if (has_cfg && cfg.req.layout_no_kf.rows > 0) {
-          cfg.ta_plan = detail::bind_temporal_align(
-              b, ta, cur_no_kf ? ta.uncond_no_kf : ta.uncond,
-              cur_no_kf ? ta.mass_log2_uncond_no_kf : ta.mass_log2_uncond, cfg.ta_query_bin, cfg.ta_key_bin,
-              cfg.ta_mass_log2, stream);
+          cfg.ta_plan = detail::bind_temporal_align(b, ta, cur_no_kf ? ta.uncond_no_kf : ta.uncond, cfg.ta_query_bin,
+                                                    cfg.ta_key_bin, cfg.ta_mass_log2, stream);
         }
       }
       b.qkv_stats_valid.fill(false);
