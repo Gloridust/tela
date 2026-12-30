@@ -589,7 +589,8 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
   if (ctx.has_temporal_align) {
     const auto it = std::find_if(ctx.win_reqs.begin(), ctx.win_reqs.end(),
                                  [](const Request& r) { return r.temporal_align.is_redistribute(); });
-    ctx.win_attn = effective_step_attention(*it, ctx.win_attn, true);
+    ctx.win_attn =
+        effective_step_attention(*it, ctx.win_attn, true, lora::has_sigma_gate(model.weights.branch_factors));
   }
   ctx.need_per_win_tables = ctx.has_per_win_text || ctx.has_any_pin || ctx.has_video_mask || ctx.has_audio_mask ||
                             !ctx.is_shared_rope || ctx.has_temporal_align;

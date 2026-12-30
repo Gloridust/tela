@@ -137,12 +137,12 @@ void run() {
           "engine reset restores av-lambda and keep-int8-blocks");
   const auto* temporal_align_opt = engine::find_option("temporal-align", h3_fam);
   require(temporal_align_opt && temporal_align_opt->kind == engine::OptionKind::text &&
-              temporal_align_opt->http == engine::HttpPolicy::allow,
+              temporal_align_opt->http == engine::HttpMode::allow,
           "H3 temporal-align registered for CLI and HTTP");
   const auto* temporal_align_mask_opt = engine::find_option("temporal-align-mask", h3_fam);
   const auto* edit_mask_opt = engine::find_option_by_role(engine::OptionRole::edit_mask, h3_fam);
   require(temporal_align_mask_opt && temporal_align_mask_opt->kind == engine::OptionKind::media_input &&
-              temporal_align_mask_opt->http == engine::HttpPolicy::upload_only &&
+              temporal_align_mask_opt->http == engine::HttpMode::upload_only &&
               temporal_align_mask_opt->role == engine::OptionRole::none &&
               edit_mask_opt && edit_mask_opt->key == "mask",
           "H3 temporal-align-mask registered as upload_only media_input without hijacking edit_mask");
