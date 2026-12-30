@@ -103,6 +103,9 @@ class Dit {
 
   std::size_t scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
                             bool spark_enabled = false) const;
+  std::size_t ring_bytes() const noexcept;
+  std::size_t workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
+                                     bool spark_enabled = false) const;
   void prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false);
   void forward(const ForwardInput& in, cudaStream_t stream);
 
