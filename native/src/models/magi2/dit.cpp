@@ -630,6 +630,7 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.scratch_bytes = scratch_arena_.capacity();
   k.moe_token_chunk = moe_token_chunk_;
   k.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
+  k.skip_layer_mask = in.skip_layer_mask;
   return k;
 }
 
@@ -851,6 +852,24 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     const int m_attn = cfg.attn_modalities(l);
     const bool split_mlp = (lp.mlp_piece != lp.attn_piece);
     const bool split_down = (lp.mlp_down_piece != lp.mlp_piece);
+
+    const bool skip_layer = !measuring && l < 64 && (((in.skip_layer_mask >> l) & std::uint64_t{1}) != 0u);
+    if (skip_layer) {
+      if (ring != nullptr) {
+        acquire_piece(weights_, ring, lp.attn_piece, false).release();
+        if (split_mlp) acquire_piece(weights_, ring, lp.mlp_piece, false).release();
+        if (!cfg.is_moe_layer(l) && split_down) acquire_piece(weights_, ring, lp.mlp_down_piece, false).release();
+        if (cfg.is_moe_layer(l)) {
+          for (int h = 0; h < cfg.moe_heads; ++h) {
+            const int p13 = lp.moe_w13_piece(h);
+            const int p2 = lp.moe_w2_piece(h);
+            acquire_piece(weights_, ring, p13, false).release();
+            if (p2 != p13) acquire_piece(weights_, ring, p2, false).release();
+          }
+        }
+      }
+      continue;
+    }
 
     PiecePin attn_lease = acquire_piece(weights_, ring, lp.attn_piece, measuring);
     const LayerAttnWeights aw =
