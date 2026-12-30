@@ -323,6 +323,8 @@ target_compile_definitions(tela_media_host PRIVATE TELA_STATIC)
 target_link_libraries(tela_media_host PUBLIC tela_memory_plan_host)
 
 add_library(tela_options_host STATIC
+  src/models/common/blob_store.cpp
+  src/models/common/cache.cpp
   src/models/common/checkpoint.cpp
   src/models/common/dial.cpp
   src/models/common/quant_meta.cpp
@@ -556,7 +558,6 @@ target_link_libraries(tela_nn PUBLIC tela_kernels tela_lora)
 tela_apply_warnings(tela_nn)
 
 add_library(tela_common STATIC
-  src/models/common/blob_store.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
   src/models/common/liteca.cpp
@@ -976,6 +977,8 @@ if(TELA_TESTS)
   tela_add_host_test(core_tier_plan tests/cpu/core/core_tier_plan.cpp tela_core_host)
   tela_add_host_test(core_os_net tests/cpu/core/core_os_net.cpp tela_seppia_serve)
   tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
+  tela_add_host_test(common_cache tests/cpu/models/common_cache.cpp tela_options_host MT RUN_SERIAL)
+  target_compile_definitions(test_common_cache PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(common_refmod tests/cpu/models/common_refmod.cpp tela_options_host)
   target_compile_definitions(test_common_refmod PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(ideogram4_preview tests/cpu/models/ideogram4_preview.cpp tela_ideogram4_preview)
