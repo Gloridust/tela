@@ -863,15 +863,18 @@ constexpr std::size_t k_fused_up_q_bytes =
     static_cast<std::size_t>(32) * static_cast<std::size_t>(k_fused_q_stride_u32) * sizeof(std::uint32_t);
 constexpr std::size_t k_fused_up_rot_bytes =
     static_cast<std::size_t>(k_threads / 16) * static_cast<std::size_t>(k_fused_rot_stride) * sizeof(float);
-static_assert(k_fused_up_smem_bytes == 36864u);
+static_assert(k_fused_up_smem_bytes == k_w4a8_fused_dyn_smem_bytes);
 static_assert(k_fused_up_q_bytes + k_fused_up_rot_bytes <= k_fused_up_smem_bytes);
+static_assert(k_fused_up_smem_bytes + static_cast<std::size_t>(k_tm64) * sizeof(float) <= k_w4a8_fused_smem_bytes);
 
 constexpr int k_tn_down64 = 64;
 constexpr std::size_t k_dn64_a_stage_bytes = static_cast<std::size_t>(k_tm128) * static_cast<std::size_t>(k_bk);
 constexpr std::size_t k_dn64_b_stage_bytes = static_cast<std::size_t>(k_tn_down64) * static_cast<std::size_t>(k_bk);
 constexpr std::size_t k_fused_dn_smem_bytes =
     static_cast<std::size_t>(k_m128_stages) * (k_dn64_a_stage_bytes + k_dn64_b_stage_bytes);
-static_assert(k_fused_dn_smem_bytes == 36864u);
+static_assert(k_fused_dn_smem_bytes == k_w4a8_fused_dyn_smem_bytes);
+static_assert(k_fused_dn_smem_bytes + (256u + linear::asym_w4a8::k_codebook_size) * sizeof(float) <=
+              k_w4a8_fused_smem_bytes);
 
 __device__ __forceinline__ void mma_step_down_n64(std::int32_t (&acc)[4][2][4], std::uint32_t a_base,
                                                   std::uint32_t b_base, int wm, int wn, int lane) {
@@ -1126,17 +1129,110 @@ wgemm_up_asym_i8_m64_n256_fused_kernel(const std::int8_t* __restrict__ x_i8, con
   }
 }
 
+__device__ __forceinline__ void flush_down_group256(std::int32_t (&i_acc)[4][2][4], float (&f_acc)[4][2][4],
+                                                    const float* act_scale, std::size_t total_pairs, int pb, int n_rows,
+                                                    int wm, int lane, int g) {
+  const float* sc_g = act_scale + static_cast<std::size_t>(g) * total_pairs + pb;
+  const int grp = lane >> 2;
+#pragma unroll
+  for (int mt = 0; mt < 4; ++mt) {
+    const int r0 = wm * 64 + mt * 16 + grp;
+    const int r1 = r0 + 8;
+    const float sc0 = (r0 < n_rows) ? __ldg(sc_g + r0) : 0.0f;
+    const float sc1 = (r1 < n_rows) ? __ldg(sc_g + r1) : 0.0f;
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      f_acc[mt][nt][0] = fmaf(static_cast<float>(i_acc[mt][nt][0]), sc0, f_acc[mt][nt][0]);
+      f_acc[mt][nt][1] = fmaf(static_cast<float>(i_acc[mt][nt][1]), sc0, f_acc[mt][nt][1]);
+      f_acc[mt][nt][2] = fmaf(static_cast<float>(i_acc[mt][nt][2]), sc1, f_acc[mt][nt][2]);
+      f_acc[mt][nt][3] = fmaf(static_cast<float>(i_acc[mt][nt][3]), sc1, f_acc[mt][nt][3]);
+      i_acc[mt][nt][0] = i_acc[mt][nt][1] = i_acc[mt][nt][2] = i_acc[mt][nt][3] = 0;
+    }
+  }
+}
+
+__device__ __forceinline__ void epilogue_down_n64(const float (&f_acc)[4][2][4], std::uint8_t* dyn_smem,
+                                                  const float* w2_s_channel, const seppia::kernels::moe::RouteWork& work,
+                                                  const seppia::kernels::moe::TileArgs& tile, __nv_bfloat16* down_out,
+                                                  int pb, int n_rows, int n0, int hidden) {
+  constexpr int k_out_stride = k_tn_down64 + 8;
+  constexpr std::size_t k_out_bytes =
+      static_cast<std::size_t>(k_tm128) * static_cast<std::size_t>(k_out_stride) * sizeof(__nv_bfloat16);
+  static_assert(k_out_bytes + static_cast<std::size_t>(k_tm128) * sizeof(std::int32_t) <= k_fused_dn_smem_bytes);
+
+  __syncthreads();
+  const int ep_tid = static_cast<int>(threadIdx.x);
+  const int ep_warp = ep_tid >> 5;
+  const int ep_lane = ep_tid & 31;
+  const int ep_wm = ep_warp >> 2;
+  const int ep_wn = ep_warp & 3;
+  const float* sc_exp = w2_s_channel + static_cast<std::size_t>(tile.expert) * static_cast<std::size_t>(hidden);
+  const int grp = ep_lane >> 2;
+  const int c2 = (ep_lane & 3) * 2;
+  const bool down_vec8 = ((hidden & 7) == 0) && is_aligned16(down_out);
+  auto* s_out = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
+  auto* s_pair_dst = reinterpret_cast<std::int32_t*>(dyn_smem + k_out_bytes);
+  if (ep_tid < k_tm128) {
+    s_pair_dst[ep_tid] = (ep_tid < n_rows) ? work.pair_dst[pb + ep_tid] : 0;
+  }
+
+  const int wm_row_base = ep_wm * 64;
+  if (wm_row_base < n_rows) {
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int ln0 = ep_wn * 16 + nt * 8 + c2;
+      const int gn0 = n0 + ln0;
+      if (gn0 >= hidden) continue;
+      const float sc0 = __ldg(sc_exp + gn0);
+      const float sc1 = __ldg(sc_exp + gn0 + 1);
+#pragma unroll
+      for (int mt = 0; mt < 4; ++mt) {
+        const int r0 = wm_row_base + mt * 16 + grp;
+        const int r1 = r0 + 8;
+        if (r0 < n_rows) {
+          store_bf16_pair_aligned(s_out + r0 * k_out_stride + ln0, f_acc[mt][nt][0] * sc0, f_acc[mt][nt][1] * sc1);
+        }
+        if (r1 < n_rows) {
+          store_bf16_pair_aligned(s_out + r1 * k_out_stride + ln0, f_acc[mt][nt][2] * sc0, f_acc[mt][nt][3] * sc1);
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  if (down_vec8) {
+    constexpr int k_vecs_per_row = k_tn_down64 / 8;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = ep_tid + i * k_threads;
+      const int r = idx / k_vecs_per_row;
+      const int vc = (idx - r * k_vecs_per_row) * 8;
+      if (r < n_rows && n0 + vc < hidden) {
+        const int dst_row = s_pair_dst[r];
+        *reinterpret_cast<float4*>(down_out + static_cast<std::size_t>(dst_row) * hidden + n0 + vc) =
+            *reinterpret_cast<const float4*>(s_out + r * k_out_stride + vc);
+      }
+    }
+  } else {
+    constexpr int k_pairs_per_row = k_tn_down64 / 2;
+    for (int idx = ep_tid; idx < n_rows * k_pairs_per_row; idx += k_threads) {
+      const int r = idx / k_pairs_per_row;
+      const int lc = (idx - r * k_pairs_per_row) * 2;
+      if (n0 + lc < hidden) {
+        const int dst_row = s_pair_dst[r];
+        *reinterpret_cast<__nv_bfloat162*>(down_out + static_cast<std::size_t>(dst_row) * hidden + n0 + lc) =
+            *reinterpret_cast<const __nv_bfloat162*>(s_out + r * k_out_stride + lc);
+      }
+    }
+  }
+}
+
 __global__ void __launch_bounds__(k_threads, 2)
 wgemm_down_asym_i8_m128_n64_g256_kernel(const std::int8_t* __restrict__ act_i8, const float* __restrict__ act_scale,
                                         const std::int8_t* __restrict__ w2_i8, const float* __restrict__ w2_s_channel,
                                         seppia::kernels::moe::RouteWork work, __nv_bfloat16* __restrict__ down_out,
                                         std::size_t total_pairs) {
   constexpr int k_mt = 4;
-  constexpr int k_out_stride = k_tn_down64 + 8;
-  constexpr std::size_t k_out_bytes =
-      static_cast<std::size_t>(k_tm128) * static_cast<std::size_t>(k_out_stride) * sizeof(__nv_bfloat16);
-  static_assert(k_out_bytes + static_cast<std::size_t>(k_tm128) * sizeof(std::int32_t) <= k_fused_dn_smem_bytes);
-
   extern __shared__ __align__(128) std::uint8_t dyn_smem[];
   constexpr std::uint32_t k_sb_off = static_cast<std::uint32_t>(k_m128_stages * k_dn64_a_stage_bytes);
   const std::uint32_t sA_base = smem_addr(dyn_smem);
@@ -1235,93 +1331,13 @@ wgemm_down_asym_i8_m128_n64_g256_kernel(const std::int8_t* __restrict__ act_i8, 
       mma_step_down_n64(i_acc, a_cur, b_cur, wm, wn, lane);
 
       if ((ks & 3) == 3) {
-        const float* sc_g = act_scale + static_cast<std::size_t>(ks >> 2) * total_pairs + pb;
-        const int grp = lane >> 2;
-#pragma unroll
-        for (int mt = 0; mt < k_mt; ++mt) {
-          const int r0 = wm * 64 + mt * 16 + grp;
-          const int r1 = r0 + 8;
-          const float sc0 = (r0 < n_rows) ? __ldg(sc_g + r0) : 0.0f;
-          const float sc1 = (r1 < n_rows) ? __ldg(sc_g + r1) : 0.0f;
-#pragma unroll
-          for (int nt = 0; nt < 2; ++nt) {
-            f_acc[mt][nt][0] = fmaf(static_cast<float>(i_acc[mt][nt][0]), sc0, f_acc[mt][nt][0]);
-            f_acc[mt][nt][1] = fmaf(static_cast<float>(i_acc[mt][nt][1]), sc0, f_acc[mt][nt][1]);
-            f_acc[mt][nt][2] = fmaf(static_cast<float>(i_acc[mt][nt][2]), sc1, f_acc[mt][nt][2]);
-            f_acc[mt][nt][3] = fmaf(static_cast<float>(i_acc[mt][nt][3]), sc1, f_acc[mt][nt][3]);
-            i_acc[mt][nt][0] = i_acc[mt][nt][1] = i_acc[mt][nt][2] = i_acc[mt][nt][3] = 0;
-          }
-        }
+        flush_down_group256(i_acc, f_acc, act_scale, total_pairs, pb, n_rows, wm, lane, ks >> 2);
       }
 
       cur = (cur == 2) ? 0 : (cur + 1);
     }
 
-    __syncthreads();
-    const int ep_tid = static_cast<int>(threadIdx.x);
-    const int ep_warp = ep_tid >> 5;
-    const int ep_lane = ep_tid & 31;
-    const int ep_wm = ep_warp >> 2;
-    const int ep_wn = ep_warp & 3;
-    const float* sc_exp = w2_s_channel + static_cast<std::size_t>(tile.expert) * static_cast<std::size_t>(hidden);
-    const int grp = ep_lane >> 2;
-    const int c2 = (ep_lane & 3) * 2;
-    const bool down_vec8 = ((hidden & 7) == 0) && is_aligned16(down_out);
-    auto* s_out = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
-    auto* s_pair_dst = reinterpret_cast<std::int32_t*>(dyn_smem + k_out_bytes);
-    if (ep_tid < k_tm128) {
-      s_pair_dst[ep_tid] = (ep_tid < n_rows) ? work.pair_dst[pb + ep_tid] : 0;
-    }
-
-    const int wm_row_base = ep_wm * 64;
-    if (wm_row_base < n_rows) {
-#pragma unroll
-      for (int nt = 0; nt < 2; ++nt) {
-        const int ln0 = ep_wn * 16 + nt * 8 + c2;
-        const int gn0 = n0 + ln0;
-        if (gn0 >= hidden) continue;
-        const float sc0 = __ldg(sc_exp + gn0);
-        const float sc1 = __ldg(sc_exp + gn0 + 1);
-#pragma unroll
-        for (int mt = 0; mt < k_mt; ++mt) {
-          const int r0 = wm_row_base + mt * 16 + grp;
-          const int r1 = r0 + 8;
-          if (r0 < n_rows) {
-            store_bf16_pair_aligned(s_out + r0 * k_out_stride + ln0, f_acc[mt][nt][0] * sc0, f_acc[mt][nt][1] * sc1);
-          }
-          if (r1 < n_rows) {
-            store_bf16_pair_aligned(s_out + r1 * k_out_stride + ln0, f_acc[mt][nt][2] * sc0, f_acc[mt][nt][3] * sc1);
-          }
-        }
-      }
-    }
-    __syncthreads();
-
-    if (down_vec8) {
-      constexpr int k_vecs_per_row = k_tn_down64 / 8;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int idx = ep_tid + i * k_threads;
-        const int r = idx / k_vecs_per_row;
-        const int vc = (idx - r * k_vecs_per_row) * 8;
-        if (r < n_rows && n0 + vc < hidden) {
-          const int dst_row = s_pair_dst[r];
-          *reinterpret_cast<float4*>(down_out + static_cast<std::size_t>(dst_row) * hidden + n0 + vc) =
-              *reinterpret_cast<const float4*>(s_out + r * k_out_stride + vc);
-        }
-      }
-    } else {
-      constexpr int k_pairs_per_row = k_tn_down64 / 2;
-      for (int idx = ep_tid; idx < n_rows * k_pairs_per_row; idx += k_threads) {
-        const int r = idx / k_pairs_per_row;
-        const int lc = (idx - r * k_pairs_per_row) * 2;
-        if (n0 + lc < hidden) {
-          const int dst_row = s_pair_dst[r];
-          *reinterpret_cast<__nv_bfloat162*>(down_out + static_cast<std::size_t>(dst_row) * hidden + n0 + lc) =
-              *reinterpret_cast<const __nv_bfloat162*>(s_out + r * k_out_stride + lc);
-        }
-      }
-    }
+    epilogue_down_n64(f_acc, dyn_smem, w2_s_channel, work, tile, down_out, pb, n_rows, n0, hidden);
   }
 }
 
@@ -1335,11 +1351,6 @@ wgemm_down_asym_w4_m128_n64_g256_kernel(const std::int8_t* __restrict__ act_i8, 
                                         seppia::kernels::moe::RouteWork work, __nv_bfloat16* __restrict__ down_out,
                                         std::size_t total_pairs) {
   constexpr int k_mt = 4;
-  constexpr int k_out_stride = k_tn_down64 + 8;
-  constexpr std::size_t k_out_bytes =
-      static_cast<std::size_t>(k_tm128) * static_cast<std::size_t>(k_out_stride) * sizeof(__nv_bfloat16);
-  static_assert(k_out_bytes + static_cast<std::size_t>(k_tm128) * sizeof(std::int32_t) <= k_fused_dn_smem_bytes);
-
   extern __shared__ __align__(128) std::uint8_t dyn_smem[];
   __shared__ float sh_e4m3[256];
   __shared__ float sh_cb[linear::asym_w4a8::k_codebook_size];
@@ -1455,93 +1466,13 @@ wgemm_down_asym_w4_m128_n64_g256_kernel(const std::int8_t* __restrict__ act_i8, 
       mma_step_down_n64(i_acc, a_cur, b_cur, wm, wn, lane);
 
       if ((ks & 3) == 3) {
-        const float* sc_g = act_scale + static_cast<std::size_t>(ks >> 2) * total_pairs + pb;
-        const int grp = lane >> 2;
-#pragma unroll
-        for (int mt = 0; mt < k_mt; ++mt) {
-          const int r0 = wm * 64 + mt * 16 + grp;
-          const int r1 = r0 + 8;
-          const float sc0 = (r0 < n_rows) ? __ldg(sc_g + r0) : 0.0f;
-          const float sc1 = (r1 < n_rows) ? __ldg(sc_g + r1) : 0.0f;
-#pragma unroll
-          for (int nt = 0; nt < 2; ++nt) {
-            f_acc[mt][nt][0] = fmaf(static_cast<float>(i_acc[mt][nt][0]), sc0, f_acc[mt][nt][0]);
-            f_acc[mt][nt][1] = fmaf(static_cast<float>(i_acc[mt][nt][1]), sc0, f_acc[mt][nt][1]);
-            f_acc[mt][nt][2] = fmaf(static_cast<float>(i_acc[mt][nt][2]), sc1, f_acc[mt][nt][2]);
-            f_acc[mt][nt][3] = fmaf(static_cast<float>(i_acc[mt][nt][3]), sc1, f_acc[mt][nt][3]);
-            i_acc[mt][nt][0] = i_acc[mt][nt][1] = i_acc[mt][nt][2] = i_acc[mt][nt][3] = 0;
-          }
-        }
+        flush_down_group256(i_acc, f_acc, act_scale, total_pairs, pb, n_rows, wm, lane, ks >> 2);
       }
 
       cur = (cur == 2) ? 0 : (cur + 1);
     }
 
-    __syncthreads();
-    const int ep_tid = static_cast<int>(threadIdx.x);
-    const int ep_warp = ep_tid >> 5;
-    const int ep_lane = ep_tid & 31;
-    const int ep_wm = ep_warp >> 2;
-    const int ep_wn = ep_warp & 3;
-    const float* sc_exp = w2_s_channel + static_cast<std::size_t>(tile.expert) * static_cast<std::size_t>(hidden);
-    const int grp = ep_lane >> 2;
-    const int c2 = (ep_lane & 3) * 2;
-    const bool down_vec8 = ((hidden & 7) == 0) && is_aligned16(down_out);
-    auto* s_out = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
-    auto* s_pair_dst = reinterpret_cast<std::int32_t*>(dyn_smem + k_out_bytes);
-    if (ep_tid < k_tm128) {
-      s_pair_dst[ep_tid] = (ep_tid < n_rows) ? work.pair_dst[pb + ep_tid] : 0;
-    }
-
-    const int wm_row_base = ep_wm * 64;
-    if (wm_row_base < n_rows) {
-#pragma unroll
-      for (int nt = 0; nt < 2; ++nt) {
-        const int ln0 = ep_wn * 16 + nt * 8 + c2;
-        const int gn0 = n0 + ln0;
-        if (gn0 >= hidden) continue;
-        const float sc0 = __ldg(sc_exp + gn0);
-        const float sc1 = __ldg(sc_exp + gn0 + 1);
-#pragma unroll
-        for (int mt = 0; mt < k_mt; ++mt) {
-          const int r0 = wm_row_base + mt * 16 + grp;
-          const int r1 = r0 + 8;
-          if (r0 < n_rows) {
-            store_bf16_pair_aligned(s_out + r0 * k_out_stride + ln0, f_acc[mt][nt][0] * sc0, f_acc[mt][nt][1] * sc1);
-          }
-          if (r1 < n_rows) {
-            store_bf16_pair_aligned(s_out + r1 * k_out_stride + ln0, f_acc[mt][nt][2] * sc0, f_acc[mt][nt][3] * sc1);
-          }
-        }
-      }
-    }
-    __syncthreads();
-
-    if (down_vec8) {
-      constexpr int k_vecs_per_row = k_tn_down64 / 8;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int idx = ep_tid + i * k_threads;
-        const int r = idx / k_vecs_per_row;
-        const int vc = (idx - r * k_vecs_per_row) * 8;
-        if (r < n_rows && n0 + vc < hidden) {
-          const int dst_row = s_pair_dst[r];
-          *reinterpret_cast<float4*>(down_out + static_cast<std::size_t>(dst_row) * hidden + n0 + vc) =
-              *reinterpret_cast<const float4*>(s_out + r * k_out_stride + vc);
-        }
-      }
-    } else {
-      constexpr int k_pairs_per_row = k_tn_down64 / 2;
-      for (int idx = ep_tid; idx < n_rows * k_pairs_per_row; idx += k_threads) {
-        const int r = idx / k_pairs_per_row;
-        const int lc = (idx - r * k_pairs_per_row) * 2;
-        if (n0 + lc < hidden) {
-          const int dst_row = s_pair_dst[r];
-          *reinterpret_cast<__nv_bfloat162*>(down_out + static_cast<std::size_t>(dst_row) * hidden + n0 + lc) =
-              *reinterpret_cast<const __nv_bfloat162*>(s_out + r * k_out_stride + lc);
-        }
-      }
-    }
+    epilogue_down_n64(f_acc, dyn_smem, w2_s_channel, work, tile, down_out, pb, n_rows, n0, hidden);
   }
 }
 
@@ -1600,6 +1531,54 @@ void validate_asym_down_shape(const AsymW4A8Expert& expert, const seppia::weight
              std::string(tag) + ": invalid convrot_groupsize");
 }
 
+struct FusedDownLaunch {
+  int pairs = 0;
+  unsigned grid_x = 0;
+  const std::int8_t* act_i8 = nullptr;
+  const float* act_scale = nullptr;
+  std::size_t fused_bytes = 0;
+  std::size_t down_bytes = 0;
+};
+
+FusedDownLaunch prepare_fused_down_launch(const AsymW4A8Expert& expert, const void* act_i8_buf,
+                                          std::size_t act_i8_bytes, int tokens,
+                                          const seppia::kernels::moe::RouteWork& work, const __nv_bfloat16* down,
+                                          const char* tag) {
+  const seppia::weights::MoeShape& s = work.shape;
+  TELA_CHECK(act_i8_buf != nullptr && down != nullptr && expert.w2_s_channel != nullptr,
+             std::string(tag) + ": null pointer");
+  TELA_CHECK(work.tiles_n != nullptr && work.tiles != nullptr && work.pair_dst != nullptr,
+             std::string(tag) + ": null RouteWork pointer");
+  TELA_CHECK(is_aligned16(act_i8_buf) && (reinterpret_cast<std::uintptr_t>(down) & 3u) == 0u,
+             std::string(tag) + ": act_i8_buf must be 16B aligned and down 4B aligned");
+  TELA_CHECK(kernels::device_cc() >= 80 &&
+                 static_cast<std::size_t>(kernels::device_smem_per_block_optin()) >= k_w4a8_fused_smem_bytes,
+             std::string(tag) + ": requires SM >= 8.0 with >= 38144 B opt-in shared memory");
+
+  const int pairs = checked::narrow<int>(checked::mul(tokens, s.top_k));
+  const std::size_t fused_bytes = asym_w4a8_fused_act_bytes(s, tokens);
+  const std::size_t down_bytes = checked::mul(checked::mul(pairs, s.hidden), sizeof(__nv_bfloat16));
+  TELA_CHECK(fused_bytes > 0u && act_i8_bytes >= fused_bytes, std::string(tag) + ": insufficient act_i8_buf");
+  TELA_CHECK(!tela::overlaps(act_i8_buf, fused_bytes, down, down_bytes),
+             std::string(tag) + ": act_i8_buf overlaps down");
+
+  const int tr = work.tile_rows > 0 ? work.tile_rows : seppia::kernels::moe::tile_rows(tokens);
+  const std::int64_t row_tiles =
+      tela::round_up((static_cast<std::int64_t>(pairs) + tr - 1) / tr + s.experts, std::int64_t{k_grid_tile_group});
+  const std::int64_t grid_x = static_cast<std::int64_t>(tela::div_up(s.hidden, k_tn_down64)) * row_tiles;
+  TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), std::string(tag) + ": grid overflow");
+
+  const std::size_t codes_b = checked::round_up(checked::mul(pairs, s.inter), std::size_t{256});
+  FusedDownLaunch out{};
+  out.pairs = pairs;
+  out.grid_x = static_cast<unsigned>(grid_x);
+  out.act_i8 = static_cast<const std::int8_t*>(act_i8_buf);
+  out.act_scale = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(act_i8_buf) + codes_b);
+  out.fused_bytes = fused_bytes;
+  out.down_bytes = down_bytes;
+  return out;
+}
+
 }  // namespace
 
 std::size_t asym_w4a8_up_unpacked_bytes(const seppia::weights::MoeShape& shape) noexcept {
@@ -1631,11 +1610,18 @@ std::size_t asym_w4a8_down_act_workspace_bytes(const seppia::weights::MoeShape& 
 
 std::size_t asym_w4a8_fused_act_bytes(const seppia::weights::MoeShape& shape, int tokens) noexcept {
   if (tokens <= 0 || shape.top_k <= 0 || shape.inter <= 0 || (shape.inter % k_fused_group) != 0) return 0u;
-  const std::size_t pairs = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k);
-  if (pairs > static_cast<std::size_t>(std::numeric_limits<int>::max())) return 0u;
-  const std::size_t codes_b = tela::round_up(pairs * static_cast<std::size_t>(shape.inter), std::size_t{256});
-  const std::size_t scales_b =
-      tela::round_up(pairs * static_cast<std::size_t>(shape.inter / k_fused_group) * sizeof(float), std::size_t{256});
+  const auto tk = static_cast<std::size_t>(shape.top_k);
+  const auto tok = static_cast<std::size_t>(tokens);
+  if (tok > static_cast<std::size_t>(std::numeric_limits<int>::max()) / tk) return 0u;
+  const std::size_t pairs = tok * tk;
+  const auto inter = static_cast<std::size_t>(shape.inter);
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  if (pairs > (k_max - 255u) / inter) return 0u;
+  const std::size_t codes_b = tela::round_up(pairs * inter, std::size_t{256});
+  const std::size_t scale_row = (inter / static_cast<std::size_t>(k_fused_group)) * sizeof(float);
+  if (pairs > (k_max - 255u) / scale_row) return 0u;
+  const std::size_t scales_b = tela::round_up(pairs * scale_row, std::size_t{256});
+  if (codes_b > k_max - scales_b) return 0u;
   return codes_b + scales_b;
 }
 
@@ -1882,13 +1868,17 @@ void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::
              "moe::wgemm_up_asym_w4a8_preunpacked_i8: null RouteWork pointer");
   TELA_CHECK(is_aligned16(x) && is_aligned16(w13_i8) && is_aligned16(act_i8_buf),
              "moe::wgemm_up_asym_w4a8_preunpacked_i8: x, w13_i8, and act_i8_buf must be 16-byte aligned");
+  TELA_CHECK(kernels::device_cc() >= 80 &&
+                 static_cast<std::size_t>(kernels::device_smem_per_block_optin()) >= k_w4a8_fused_smem_bytes,
+             "moe::wgemm_up_asym_w4a8_preunpacked_i8: requires SM >= 8.0 with >= 38144 B opt-in shared memory");
 
-  const std::size_t x_bytes =
-      static_cast<std::size_t>(tokens) * static_cast<std::size_t>(s.hidden) * sizeof(__nv_bfloat16);
+  const int pairs = checked::narrow<int>(checked::mul(tokens, s.top_k));
+  const std::size_t x_bytes = checked::mul(checked::mul(tokens, s.hidden), sizeof(__nv_bfloat16));
   const std::size_t fused_bytes = asym_w4a8_fused_act_bytes(s, tokens);
   const std::size_t q_bytes = asym_w4a8_up_act_workspace_bytes(s, tokens);
   const std::size_t w_bytes = asym_w4a8_up_unpacked_bytes(s);
-  TELA_CHECK(act_i8_bytes >= fused_bytes, "moe::wgemm_up_asym_w4a8_preunpacked_i8: insufficient act_i8_buf");
+  TELA_CHECK(fused_bytes > 0u && act_i8_bytes >= fused_bytes,
+             "moe::wgemm_up_asym_w4a8_preunpacked_i8: insufficient act_i8_buf");
   TELA_CHECK(act_ws != nullptr && act_ws_bytes >= q_bytes && is_aligned16(act_ws),
              "moe::wgemm_up_asym_w4a8_preunpacked_i8: insufficient or unaligned activation workspace");
   TELA_CHECK(!tela::overlaps(x, x_bytes, act_i8_buf, fused_bytes) &&
@@ -1903,24 +1893,24 @@ void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::
   float* x_scale = nullptr;
   quantize_asym_act(x, tokens, s.hidden, use_rot, act_ws, x_i8, x_scale, stream);
 
-  const std::int64_t pairs = static_cast<std::int64_t>(tokens) * s.top_k;
   const int tr = work.tile_rows > 0 ? work.tile_rows : seppia::kernels::moe::tile_rows(tokens);
-  const std::int64_t sub_tiles =
-      tela::round_up(((pairs + tr - 1) / tr + s.experts) * std::int64_t{2}, std::int64_t{2 * k_grid_tile_group});
+  const std::int64_t sub_tiles = tela::round_up(
+      ((static_cast<std::int64_t>(pairs) + tr - 1) / tr + s.experts) * std::int64_t{2},
+      std::int64_t{2 * k_grid_tile_group});
   const std::int64_t grid_x = static_cast<std::int64_t>(s.inter / k_fused_group) * sub_tiles;
   TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), "moe::wgemm_up_asym_w4a8_preunpacked_i8: grid overflow");
 
-  const std::size_t codes_b = tela::round_up(static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.inter),
-                                             std::size_t{256});
+  const std::size_t codes_b = checked::round_up(checked::mul(pairs, s.inter), std::size_t{256});
   auto* act_i8 = static_cast<std::int8_t*>(act_i8_buf);
   auto* act_scale = reinterpret_cast<float*>(static_cast<std::uint8_t*>(act_i8_buf) + codes_b);
 
-  constexpr int k_dyn_bytes = static_cast<int>(k_fused_up_smem_bytes);
   const bool is_split = (expert.gate_up == seppia::weights::GateUpLayout::split);
   auto launch = [&]<bool kS, bool kR>() {
-    (void)kernels::configure_smem<wgemm_up_asym_i8_m64_n256_fused_kernel<kS, kR>, true>(k_dyn_bytes);
+    const int dev = kernels::configure_smem<wgemm_up_asym_i8_m64_n256_fused_kernel<kS, kR>, true>(
+        static_cast<int>(k_w4a8_fused_dyn_smem_bytes));
+    TELA_CHECK(dev >= 0, "moe::wgemm_up_asym_w4a8_preunpacked_i8: configure_smem failed");
     wgemm_up_asym_i8_m64_n256_fused_kernel<kS, kR>
-        <<<static_cast<unsigned>(grid_x), k_threads, k_fused_up_smem_bytes, stream>>>(
+        <<<static_cast<unsigned>(grid_x), k_threads, k_w4a8_fused_dyn_smem_bytes, stream>>>(
             x_i8, x_scale, w13_i8, expert.w13_s_channel, work, act_i8, act_scale, static_cast<std::size_t>(pairs));
   };
   if (is_split) {
@@ -1944,40 +1934,20 @@ void wgemm_down_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std
              "moe::wgemm_down_asym_w4a8_preunpacked_i8: inter must be a multiple of 256");
   if (tokens == 0) return;
 
-  TELA_CHECK(act_i8_buf != nullptr && down != nullptr && w2_i8 != nullptr && expert.w2_s_channel != nullptr,
-             "moe::wgemm_down_asym_w4a8_preunpacked_i8: null pointer");
-  TELA_CHECK(work.tiles_n != nullptr && work.tiles != nullptr && work.pair_dst != nullptr,
-             "moe::wgemm_down_asym_w4a8_preunpacked_i8: null RouteWork pointer");
-  TELA_CHECK(is_aligned16(act_i8_buf) && is_aligned16(w2_i8) && (reinterpret_cast<std::uintptr_t>(down) & 3u) == 0u,
-             "moe::wgemm_down_asym_w4a8_preunpacked_i8: act_i8_buf/w2_i8 must be 16B aligned and down 4B aligned");
-
-  const int pairs = checked::narrow<int>(checked::mul(tokens, s.top_k));
-  const std::size_t fused_bytes = asym_w4a8_fused_act_bytes(s, tokens);
-  const std::size_t down_bytes =
-      static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.hidden) * sizeof(__nv_bfloat16);
+  TELA_CHECK(w2_i8 != nullptr && is_aligned16(w2_i8),
+             "moe::wgemm_down_asym_w4a8_preunpacked_i8: w2_i8 must be non-null and 16B aligned");
+  const FusedDownLaunch ln = prepare_fused_down_launch(expert, act_i8_buf, act_i8_bytes, tokens, work, down,
+                                                       "moe::wgemm_down_asym_w4a8_preunpacked_i8");
   const std::size_t w_bytes = asym_w4a8_down_unpacked_bytes(s);
-  TELA_CHECK(act_i8_bytes >= fused_bytes, "moe::wgemm_down_asym_w4a8_preunpacked_i8: insufficient act_i8_buf");
-  TELA_CHECK(!tela::overlaps(act_i8_buf, fused_bytes, down, down_bytes) &&
-                 !tela::overlaps(act_i8_buf, fused_bytes, w2_i8, w_bytes) &&
-                 !tela::overlaps(down, down_bytes, w2_i8, w_bytes),
+  TELA_CHECK(!tela::overlaps(act_i8_buf, ln.fused_bytes, w2_i8, w_bytes) &&
+                 !tela::overlaps(down, ln.down_bytes, w2_i8, w_bytes),
              "moe::wgemm_down_asym_w4a8_preunpacked_i8: buffer overlap detected");
 
-  const int tr = work.tile_rows > 0 ? work.tile_rows : seppia::kernels::moe::tile_rows(tokens);
-  const std::int64_t row_tiles =
-      tela::round_up((static_cast<std::int64_t>(pairs) + tr - 1) / tr + s.experts, std::int64_t{k_grid_tile_group});
-  const std::int64_t grid_x = static_cast<std::int64_t>(tela::div_up(s.hidden, k_tn_down64)) * row_tiles;
-  TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), "moe::wgemm_down_asym_w4a8_preunpacked_i8: grid overflow");
-
-  const std::size_t codes_b = tela::round_up(static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.inter),
-                                             std::size_t{256});
-  const auto* act_i8 = static_cast<const std::int8_t*>(act_i8_buf);
-  const auto* act_scale = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(act_i8_buf) + codes_b);
-
-  constexpr int k_dyn_bytes = static_cast<int>(k_fused_dn_smem_bytes);
-  (void)kernels::configure_smem<wgemm_down_asym_i8_m128_n64_g256_kernel, true>(k_dyn_bytes);
-  wgemm_down_asym_i8_m128_n64_g256_kernel
-      <<<static_cast<unsigned>(grid_x), k_threads, k_fused_dn_smem_bytes, stream>>>(
-          act_i8, act_scale, w2_i8, expert.w2_s_channel, work, down, static_cast<std::size_t>(pairs));
+  const int dev = kernels::configure_smem<wgemm_down_asym_i8_m128_n64_g256_kernel, true>(
+      static_cast<int>(k_w4a8_fused_dyn_smem_bytes));
+  TELA_CHECK(dev >= 0, "moe::wgemm_down_asym_w4a8_preunpacked_i8: configure_smem failed");
+  wgemm_down_asym_i8_m128_n64_g256_kernel<<<ln.grid_x, k_threads, k_w4a8_fused_dyn_smem_bytes, stream>>>(
+      ln.act_i8, ln.act_scale, w2_i8, expert.w2_s_channel, work, down, static_cast<std::size_t>(ln.pairs));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1987,46 +1957,31 @@ void wgemm_down_asym_w4a8_direct_i8(const AsymW4A8Expert& expert, const void* ac
   TELA_CHECK(tokens >= 0, "moe::wgemm_down_asym_w4a8_direct_i8: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
   validate_asym_down_shape(expert, s, "moe::wgemm_down_asym_w4a8_direct_i8");
-  TELA_CHECK((s.inter % k_fused_group) == 0 && !expert.w2_is_sym_int4 && expert.w2_bits == 4,
-             "moe::wgemm_down_asym_w4a8_direct_i8: requires 4-bit asym w2 and inter multiple of 256");
+  TELA_CHECK((s.inter % k_fused_group) == 0 && !expert.w2_is_sym_int4 && expert.w2_bits == 4 &&
+                 expert.group_size >= 16 && (expert.group_size % 16) == 0 && (s.inter % expert.group_size) == 0,
+             "moe::wgemm_down_asym_w4a8_direct_i8: requires 4-bit asym w2 with valid group_size and inter % 256 == 0");
   if (tokens == 0) return;
 
-  TELA_CHECK(act_i8_buf != nullptr && down != nullptr && expert.w2_codes != nullptr && expert.w2_codebook != nullptr &&
-                 expert.w2_s_rel != nullptr && expert.w2_s_channel != nullptr,
-             "moe::wgemm_down_asym_w4a8_direct_i8: null pointer");
-  TELA_CHECK(work.tiles_n != nullptr && work.tiles != nullptr && work.pair_dst != nullptr,
-             "moe::wgemm_down_asym_w4a8_direct_i8: null RouteWork pointer");
-  TELA_CHECK(is_aligned16(act_i8_buf) && (reinterpret_cast<std::uintptr_t>(expert.w2_codes) & 7u) == 0u &&
-                 (reinterpret_cast<std::uintptr_t>(down) & 3u) == 0u,
-             "moe::wgemm_down_asym_w4a8_direct_i8: act_i8_buf 16B, w2_codes 8B, down 4B alignment required");
+  TELA_CHECK(expert.w2_codes != nullptr && expert.w2_codebook != nullptr && expert.w2_s_rel != nullptr &&
+                 (reinterpret_cast<std::uintptr_t>(expert.w2_codes) & 7u) == 0u,
+             "moe::wgemm_down_asym_w4a8_direct_i8: w2_codes/codebook/s_rel must be non-null and w2_codes 8B aligned");
+  const FusedDownLaunch ln = prepare_fused_down_launch(expert, act_i8_buf, act_i8_bytes, tokens, work, down,
+                                                       "moe::wgemm_down_asym_w4a8_direct_i8");
+  const std::size_t w2_codes_bytes =
+      checked::mul(checked::mul(s.experts, s.hidden), static_cast<std::size_t>(s.inter / 2));
+  TELA_CHECK(!tela::overlaps(act_i8_buf, ln.fused_bytes, expert.w2_codes, w2_codes_bytes) &&
+                 !tela::overlaps(down, ln.down_bytes, expert.w2_codes, w2_codes_bytes),
+             "moe::wgemm_down_asym_w4a8_direct_i8: buffer overlap detected");
 
-  const int pairs = checked::narrow<int>(checked::mul(tokens, s.top_k));
-  const std::size_t fused_bytes = asym_w4a8_fused_act_bytes(s, tokens);
-  const std::size_t down_bytes =
-      static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.hidden) * sizeof(__nv_bfloat16);
-  TELA_CHECK(act_i8_bytes >= fused_bytes, "moe::wgemm_down_asym_w4a8_direct_i8: insufficient act_i8_buf");
-  TELA_CHECK(!tela::overlaps(act_i8_buf, fused_bytes, down, down_bytes),
-             "moe::wgemm_down_asym_w4a8_direct_i8: act_i8_buf overlaps down");
-
-  const int tr = work.tile_rows > 0 ? work.tile_rows : seppia::kernels::moe::tile_rows(tokens);
-  const std::int64_t row_tiles =
-      tela::round_up((static_cast<std::int64_t>(pairs) + tr - 1) / tr + s.experts, std::int64_t{k_grid_tile_group});
-  const std::int64_t grid_x = static_cast<std::int64_t>(tela::div_up(s.hidden, k_tn_down64)) * row_tiles;
-  TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), "moe::wgemm_down_asym_w4a8_direct_i8: grid overflow");
-
-  const std::size_t codes_b = tela::round_up(static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.inter),
-                                             std::size_t{256});
-  const auto* act_i8 = static_cast<const std::int8_t*>(act_i8_buf);
-  const auto* act_scale = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(act_i8_buf) + codes_b);
-
-  constexpr int k_dyn_bytes = static_cast<int>(k_fused_dn_smem_bytes);
   const bool g16 = (expert.group_size == 16);
   auto launch = [&]<bool kPE, bool kG16>() {
-    (void)kernels::configure_smem<wgemm_down_asym_w4_m128_n64_g256_kernel<kPE, kG16>, true>(k_dyn_bytes);
+    const int dev = kernels::configure_smem<wgemm_down_asym_w4_m128_n64_g256_kernel<kPE, kG16>, true>(
+        static_cast<int>(k_w4a8_fused_dyn_smem_bytes));
+    TELA_CHECK(dev >= 0, "moe::wgemm_down_asym_w4a8_direct_i8: configure_smem failed");
     wgemm_down_asym_w4_m128_n64_g256_kernel<kPE, kG16>
-        <<<static_cast<unsigned>(grid_x), k_threads, k_fused_dn_smem_bytes, stream>>>(
-            act_i8, act_scale, expert.w2_codes, expert.w2_codebook, expert.w2_s_rel, expert.w2_s_channel,
-            expert.group_size, work, down, static_cast<std::size_t>(pairs));
+        <<<ln.grid_x, k_threads, k_w4a8_fused_dyn_smem_bytes, stream>>>(
+            ln.act_i8, ln.act_scale, expert.w2_codes, expert.w2_codebook, expert.w2_s_rel, expert.w2_s_channel,
+            expert.group_size, work, down, static_cast<std::size_t>(ln.pairs));
   };
   if (expert.codebook_per_expert) {
     if (g16) launch.template operator()<true, true>();

@@ -1606,8 +1606,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                                        mh.expert.asym.gate_up != sw::GateUpLayout::nongated;
             const kmoe::W4A8FusedPath fused_path =
                 can_pair_asym
-                    ? kmoe::pick_w4a8_fused_path(e_inter, profile_.facts.cc, profile_.facts.smem, hoist_w2,
-                                                 mh.expert.asym.w2_is_sym_int4, mh.expert.asym.w2_bits,
+                    ? kmoe::pick_w4a8_fused_path(e_inter, profile_.facts.cc, profile_.facts.smem, profile_.facts.l2,
+                                                 hoist_w2, mh.expert.asym.w2_is_sym_int4, mh.expert.asym.w2_bits,
                                                  mh.expert.asym.group_size)
                     : kmoe::W4A8FusedPath::none;
             const bool use_fused_i8 = (fused_path != kmoe::W4A8FusedPath::none);
