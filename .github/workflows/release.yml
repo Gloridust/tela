@@ -224,7 +224,9 @@ jobs:
         run: |
           set -euo pipefail
           echo "Building shipped targets (fork release build)."
-          cmake --build build --parallel 4 --target tela tela_w4a4 tela-cli tela-validate tela-bench
+          # Build all non-test targets: --target tela resolves to the tela-cli output file
+          # (also named tela), leaving libtela.so unbuilt and breaking cmake --install.
+          cmake --build build --parallel 4
 
       - name: Show sccache stats & stop server
         if: ${{ !cancelled() }}
