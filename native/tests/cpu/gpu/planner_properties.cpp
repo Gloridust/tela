@@ -334,6 +334,41 @@ void test_partial_owned_and_uma_dual_byte_evictions() {
     const gpu::EvictionPlan ep = gpu::pick_evictions(pin_snap, stages, incoming, 0);
     require(!ep.fits && ep.stage_ids.empty(), "pin exhaustion must not evict non-pin host stages");
   }
+
+  // ResourceKind::pin exhaustion evicts pin-only and mixed (VRAM+pin) stages in role/cost order,
+  // skipping non-pin stages and pinned_required stages.
+  {
+    const gpu::Snapshot pin_snap{
+        .limits = {
+            {{gpu::ResourceKind::device, 0}, {.free_bytes = 20 * GiB, .owned_bytes = 4 * GiB}, true, false},
+            {{gpu::ResourceKind::ram, 0}, {.free_bytes = 32 * GiB, .owned_bytes = 10 * GiB}, true, false},
+            {{gpu::ResourceKind::pin, 0},
+             {.free_bytes = 256 * MiB, .owned_bytes = 6 * GiB, .cap_bytes = 8 * GiB},
+             true,
+             false},
+        },
+    };
+    const std::array<gpu::EvictableStage, 4> stages{{
+        {.stage_id = 1u, .role = gpu::StageRole::scratch, .vram_bytes = 1 * GiB, .host_bytes = 2 * GiB,
+         .reload_cost_ms = 0.0, .pinned_required = false, .pin_bytes = 0},
+        {.stage_id = 2u, .role = gpu::StageRole::aux_encoder, .vram_bytes = 0, .host_bytes = 0,
+         .reload_cost_ms = 5.0, .pinned_required = true, .pin_bytes = 2 * GiB},
+        {.stage_id = 3u, .role = gpu::StageRole::backbone_shadow, .vram_bytes = 0, .host_bytes = 0,
+         .reload_cost_ms = 100.0, .pinned_required = false, .pin_bytes = 2 * GiB},
+        {.stage_id = 4u, .role = gpu::StageRole::backbone_resident, .vram_bytes = 4 * GiB, .host_bytes = 0,
+         .reload_cost_ms = 500.0, .pinned_required = false, .pin_bytes = 4 * GiB},
+    }};
+    const std::array<gpu::PhaseCost, 1> incoming{{{gpu::Phase::encode, 0, {gpu::ResourceKind::pin, 0}, 2 * GiB, 0}}};
+    const gpu::EvictionPlan ep = gpu::pick_evictions(pin_snap, stages, incoming, 0);
+    require(ep.fits && ep.stage_ids.size() == 1 && ep.stage_ids[0] == 3u,
+            "pin-only stage evicted first to resolve ResourceKind::pin exhaustion");
+
+    const std::array<gpu::PhaseCost, 1> incoming_big{
+        {{gpu::Phase::encode, 0, {gpu::ResourceKind::pin, 0}, 4 * GiB, 0}}};
+    const gpu::EvictionPlan ep_big = gpu::pick_evictions(pin_snap, stages, incoming_big, 0);
+    require(ep_big.fits && ep_big.stage_ids.size() == 2 && ep_big.stage_ids[0] == 3u && ep_big.stage_ids[1] == 4u,
+            "pin exhaustion escalates to mixed VRAM+pin stage while skipping non-pin and pinned_required stages");
+  }
 }
 
 }  // namespace

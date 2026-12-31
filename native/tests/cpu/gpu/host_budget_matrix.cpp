@@ -1,8 +1,11 @@
 #include "common/test_support.h"
+#include "core/admission.h"
+#include "core/capacity_host.h"
 #include "core/heap.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/ring.h"
+#include "core/tier_plan.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -199,6 +202,93 @@ void test_exhausted_avail_and_pin_ceiling_budget_cap() {
   }
 }
 
+void test_windows_reclaimable_ws_live_pin_parity() {
+  using namespace tela::admission;
+  constexpr std::size_t k_total = 32 * GiB;
+  constexpr std::size_t k_raw_avail = 6 * GiB;
+  constexpr std::size_t k_reclaim_ws = 4 * GiB;
+  constexpr std::size_t k_commit_avail = 20 * GiB;
+  constexpr std::size_t k_pin_limit = 14 * GiB;
+  constexpr std::size_t k_floor = os::host_reserve_bytes(k_total);  // 4 GiB
+
+  // Simulate non-live Windows HostMemInfo (available = raw + reclaimable_ws) vs live Ledger (free = raw).
+  const os::HostCapacity win_cap{
+      .memory = os::HostMemInfo{k_total, k_raw_avail + k_reclaim_ws, k_commit_avail, k_reclaim_ws},
+      .cgroup_available_bytes = std::nullopt,
+      .budget_cap_bytes = 0,
+      .pin_limit_bytes = k_pin_limit,
+      .pin_headroom_bytes = k_floor,
+  };
+  Ledger live_ledger({
+      Limit{{ResourceKind::ram, 0}, Account{.free_bytes = k_raw_avail, .cap_bytes = k_total}, true, false},
+      Limit{{ResourceKind::commit, 0}, Account{.free_bytes = k_commit_avail}, true, false},
+      Limit{{ResourceKind::pin, 0}, Account{.free_bytes = k_pin_limit, .cap_bytes = k_pin_limit}, true, false},
+  });
+
+  const os::HostBudget live_hb =
+      tela::cuda::build_live_host_budget(win_cap, &live_ledger, 0, 512 * MiB, true, std::nullopt, true);
+  require(live_hb.total_bytes == k_total, "live_hb preserves physical total_bytes");
+  require(live_hb.avail_bytes == k_raw_avail,
+          "live_hb excludes Windows reclaimable_ws_bytes (matches read_host_capacity(true))");
+  const tela::core::Tier1Budget t1 = tela::core::plan_tier1_budget(live_hb);
+  const std::size_t expected_pin_fit = k_raw_avail - k_floor;  // 2 GiB
+  require(t1.host_pin_budget_bytes == expected_pin_fit,
+          "plan_tier1_budget(live_hb) equals live physical RAM above floor (2 GiB, not inflated 6 GiB)");
+
+  // Exact reserve_host_ram + reserve_host_pin parity against the live Ledger.
+  {
+    const std::array<Amount, 2> ram_ok{
+        {{Resource{ResourceKind::ram, 0}, expected_pin_fit}, {Resource{ResourceKind::commit, 0}, expected_pin_fit}}};
+    auto g_ram = live_ledger.reserve(ram_ok);
+    g_ram.back([] {});
+    const std::array<Amount, 3> pin_ok{{{Resource{ResourceKind::ram, 0}, 0, k_floor},
+                                        {Resource{ResourceKind::commit, 0}, 0, k_floor},
+                                        {Resource{ResourceKind::pin, 0}, expected_pin_fit}}};
+    auto g_pin = live_ledger.reserve(pin_ok);
+    g_pin.back([] {});
+    g_pin.release([] {});
+    g_ram.release([] {});
+  }
+  {
+    const std::size_t over = expected_pin_fit + 4096;
+    const std::array<Amount, 2> ram_over{
+        {{Resource{ResourceKind::ram, 0}, over}, {Resource{ResourceKind::commit, 0}, over}}};
+    auto g_ram = live_ledger.reserve(ram_over);
+    g_ram.back([] {});
+    const std::array<Amount, 3> pin_over{{{Resource{ResourceKind::ram, 0}, 0, k_floor},
+                                          {Resource{ResourceKind::commit, 0}, 0, k_floor},
+                                          {Resource{ResourceKind::pin, 0}, over}}};
+    bool threw_exhausted = false;
+    try {
+      auto g_pin = live_ledger.reserve(pin_over);
+      (void)g_pin;
+    } catch (const Exhausted&) {
+      threw_exhausted = true;
+    }
+    require(threw_exhausted, "live reserve_host_pin rejects 1 page past live_hb budget (exact parity)");
+    g_ram.release([] {});
+  }
+
+  // DXGI non-local budget, cgroup cap, --ram-budget, and zero pin limit.
+  const os::HostBudget dxgi_hb =
+      tela::cuda::build_live_host_budget(win_cap, &live_ledger, 0, 512 * MiB, true, 3 * GiB, true);
+  require(dxgi_hb.pin_free_bytes == 3 * GiB, "live_hb honors DXGI non-local segment budget");
+
+  os::HostCapacity capped_cap = win_cap;
+  capped_cap.cgroup_available_bytes = 5 * GiB;
+  capped_cap.budget_cap_bytes = 4 * GiB;
+  const os::HostBudget capped_hb =
+      tela::cuda::build_live_host_budget(capped_cap, nullptr, 0, 1 * GiB, true, std::nullopt, false);
+  require(capped_hb.avail_bytes == 3 * GiB, "live_hb clamps avail_bytes to min(raw, cgroup, budget - rss)");
+
+  os::HostCapacity zero_pin_cap = win_cap;
+  zero_pin_cap.pin_limit_bytes = 0;
+  const os::HostBudget zero_pin_hb =
+      tela::cuda::build_live_host_budget(zero_pin_cap, nullptr, 0, 0, true, std::nullopt, false);
+  require(!zero_pin_hb.allow_pin && zero_pin_hb.pin_free_bytes == 0,
+          "live_hb disables pinning when pin_limit_bytes == 0");
+}
+
 }  // namespace
 
 int main() {
@@ -208,5 +298,6 @@ int main() {
     test_lifted_budget_parse_over_1_tib();
     test_vmm_grow_step_wddm_settle_and_pin_slices();
     test_exhausted_avail_and_pin_ceiling_budget_cap();
+    test_windows_reclaimable_ws_live_pin_parity();
   });
 }
