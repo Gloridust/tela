@@ -140,6 +140,7 @@ bool project(Limit& limit, const PhaseCost& cost, Fit& fit) {
 
 bool is_vram_res(ResourceKind k) noexcept { return k == ResourceKind::device || k == ResourceKind::process; }
 bool is_host_res(ResourceKind k) noexcept { return k == ResourceKind::ram || k == ResourceKind::commit || k == ResourceKind::cgroup; }
+bool is_pin_res(ResourceKind k) noexcept { return k == ResourceKind::pin; }
 
 void release_stage(Snapshot& snap, const EvictableStage& stage, int dev_id, std::uint64_t& seq) {
   auto drop = [&](Resource res, std::size_t bytes) {
@@ -171,6 +172,7 @@ void release_stage(Snapshot& snap, const EvictableStage& stage, int dev_id, std:
   };
   drop({ResourceKind::device, dev_id}, stage.vram_bytes);
   for (ResourceKind rk : {ResourceKind::ram, ResourceKind::commit, ResourceKind::cgroup}) drop({rk, 0}, stage.host_bytes);
+  drop({ResourceKind::pin, 0}, stage.pin_bytes);
 }
 
 }  // namespace
@@ -208,7 +210,7 @@ EvictionPlan pick_evictions(const Snapshot& snapshot, std::span<const EvictableS
   std::vector<const EvictableStage*> cands;
   cands.reserve(stages.size());
   for (const EvictableStage& s : stages)
-    if (!s.pinned_required && (s.vram_bytes > 0 || s.host_bytes > 0)) cands.push_back(&s);
+    if (!s.pinned_required && (s.vram_bytes > 0 || s.host_bytes > 0 || s.pin_bytes > 0)) cands.push_back(&s);
   std::ranges::sort(cands, [](const EvictableStage* a, const EvictableStage* b) {
     if (a->role != b->role) return a->role < b->role;
     if (a->reload_cost_ms != b->reload_cost_ms) return a->reload_cost_ms < b->reload_cost_ms;
@@ -221,7 +223,8 @@ EvictionPlan pick_evictions(const Snapshot& snapshot, std::span<const EvictableS
   for (const EvictableStage* st : cands) {
     const ResourceKind b = out.fit.resource.kind;
     if (!((is_vram_res(b) && st->vram_bytes > 0) ||
-          (is_host_res(b) && (st->host_bytes > 0 || (unified && st->vram_bytes > 0)))))
+          (is_host_res(b) && (st->host_bytes > 0 || (unified && st->vram_bytes > 0))) ||
+          (is_pin_res(b) && st->pin_bytes > 0)))
       continue;
     release_stage(working, *st, device_id, seq);
     out.stage_ids.push_back(st->stage_id);

@@ -178,12 +178,19 @@ bool PinnedUploader::ensure_gpu() {
 std::size_t PinnedUploader::host_bounce_limit() const noexcept {
   if (host_bounce_) return host_bounce_payload_bytes_;
   std::size_t payload = std::min(k_host_bounce_bytes, slot_bytes_);
-  if (const auto ram = cuda::memory_ledger().inspect({admission::ResourceKind::ram, 0}); ram && ram->account.cap_bytes) {
-    const std::size_t rem = vram::sat_sub(*ram->account.cap_bytes, ram->account.owned_bytes);
-    if (rem > 2 * k_direct_align_bytes) {
-      const std::size_t max_pay = ((rem - 2 * k_direct_align_bytes) / k_direct_align_bytes) * k_direct_align_bytes;
-      if (max_pay >= (std::size_t(64) << 10) && max_pay < payload) payload = max_pay;
-    }
+  std::size_t ram_floor = 0;
+  try {
+    ram_floor = cuda::refresh_host_memory();
+  } catch (...) {
+    ram_floor = os::host_pin_headroom_bytes();
+  }
+  const std::size_t rem =
+      admission::available_ram_above_floor(&cuda::memory_ledger(), os::host_mem_info(), ram_floor);
+  if (rem > 2 * k_direct_align_bytes) {
+    const std::size_t max_pay = ((rem - 2 * k_direct_align_bytes) / k_direct_align_bytes) * k_direct_align_bytes;
+    if (max_pay < payload) payload = max_pay;
+  } else {
+    payload = k_direct_align_bytes;
   }
   return std::max(payload, k_direct_align_bytes);
 }
