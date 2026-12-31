@@ -166,8 +166,18 @@ ClipProbe parse_clip_probe(std::string_view raw, std::string_view label) {
     const auto [stop, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), val);
     return (ec == std::errc{} && stop == trimmed.data() + trimmed.size() && std::isfinite(val) && val > 0.0) ? val : 0.0;
   };
+  auto parse_signed_double = [](std::string_view v, double& out) noexcept -> bool {
+    const std::string_view trimmed = parse::trim(v);
+    if (trimmed.empty()) return false;
+    double val = 0.0;
+    const auto [stop, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), val);
+    if (ec != std::errc{} || stop != trimmed.data() + trimmed.size() || !std::isfinite(val)) return false;
+    out = val;
+    return true;
+  };
   enum class ProbeSection : std::uint8_t { none, stream, format };
   ProbeSection section = ProbeSection::none;
+  bool in_side_data = false;
   struct StreamRec {
     std::string codec_type;
     std::string codec_name;
@@ -178,12 +188,18 @@ ClipProbe parse_clip_probe(std::string_view raw, std::string_view label) {
     std::int64_t nb_frames = 0;
     double duration_s = 0.0;
     int sample_rate = 0;
+    double rotation_deg = 0.0;
+    bool has_side_data_rotation = false;
   } cur;
   auto commit = [&]() {
     if (cur.codec_type == "video" && !got_video) {
       got_video = true;
       p.width = cur.width;
       p.height = cur.height;
+      if (std::isfinite(cur.rotation_deg) && std::abs(cur.rotation_deg) < 1e9) {
+        const long long deg = std::llround(cur.rotation_deg);
+        if ((std::llabs(deg) % 180LL) == 90LL) std::swap(p.width, p.height);
+      }
       avg_num = cur.avg_n;
       avg_den = cur.avg_d;
       r_num = cur.r_n;
@@ -206,20 +222,32 @@ ClipProbe parse_clip_probe(std::string_view raw, std::string_view label) {
     if (line == "[STREAM]") {
       commit();
       section = ProbeSection::stream;
+      in_side_data = false;
       continue;
     }
     if (line == "[/STREAM]") {
       commit();
       section = ProbeSection::none;
+      in_side_data = false;
+      continue;
+    }
+    if (line == "[SIDE_DATA]") {
+      if (section == ProbeSection::stream) in_side_data = true;
+      continue;
+    }
+    if (line == "[/SIDE_DATA]") {
+      in_side_data = false;
       continue;
     }
     if (line == "[FORMAT]") {
       commit();
       section = ProbeSection::format;
+      in_side_data = false;
       continue;
     }
     if (line == "[/FORMAT]") {
       section = ProbeSection::none;
+      in_side_data = false;
       continue;
     }
     const std::size_t eq = line.find('=');
@@ -227,6 +255,17 @@ ClipProbe parse_clip_probe(std::string_view raw, std::string_view label) {
     const std::string_view key = line.substr(0, eq), val = line.substr(eq + 1);
     if (section == ProbeSection::format) {
       if (key == "duration" && format_duration_s <= 0.0) format_duration_s = parse_pos_double(val);
+      continue;
+    }
+    if (section != ProbeSection::stream) continue;
+    if (in_side_data) {
+      if (key == "rotation") {
+        double deg = 0.0;
+        if (parse_signed_double(val, deg)) {
+          cur.rotation_deg = deg;
+          cur.has_side_data_rotation = true;
+        }
+      }
       continue;
     }
     if (key == "codec_type") cur.codec_type = std::string(val);
@@ -242,6 +281,9 @@ ClipProbe parse_clip_probe(std::string_view raw, std::string_view label) {
       if (ec == std::errc{} && stop == val.data() + val.size() && nf > 0) cur.nb_frames = nf;
     } else if (key == "sample_rate") {
       (void)std::from_chars(val.data(), val.data() + val.size(), cur.sample_rate);
+    } else if (key == "TAG:rotate" && !cur.has_side_data_rotation) {
+      double deg = 0.0;
+      if (parse_signed_double(val, deg)) cur.rotation_deg = deg;
     }
   }
   commit();
@@ -443,10 +485,8 @@ std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, 
 ClipProbe probe_clip_stream(const fs::path& file) {
   const std::string u8 = parse::utf8_from_path(file);
   if (!fs::exists(file)) fail("no such file " + u8);
-  const auto raw = capture(
-      {require_media_tool("ffprobe", "probing " + u8), "-v", "error", "-show_entries",
-       "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,sample_rate:format=duration",
-       "-of", "default", u8});
+  const auto raw = capture({require_media_tool("ffprobe", "probing " + u8), "-v", "error", "-show_streams",
+                            "-show_format", "-of", "default", u8});
   return media_detail::parse_clip_probe(std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size()), u8);
 }
 
