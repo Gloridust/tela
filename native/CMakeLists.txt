@@ -384,6 +384,7 @@ add_library(tela_magi2_spec STATIC
   src/models/magi2/quant_plan.cpp
   src/models/magi2/ref_media.cpp
   src/models/magi2/resume.cpp
+  src/models/magi2/stitch.cpp
 )
 tela_apply_warnings(tela_magi2_spec)
 target_include_directories(tela_magi2_spec PUBLIC src include)
@@ -677,6 +678,7 @@ add_library(tela_magi2 STATIC
   src/models/magi2/dit.cpp
   src/models/magi2/hessian_capture.cpp
   src/models/magi2/sampling.cpp
+  src/models/magi2/windowed.cpp
   src/models/magi2/cond_media.cpp
   src/models/magi2/quantize.cpp
   src/models/magi2/decode.cpp
@@ -999,6 +1001,7 @@ if(TELA_TESTS)
   tela_add_host_test(magi2_wave1_spec tests/cpu/models/magi2_wave1_spec.cpp tela_options_host tela_families_stub_host)
   tela_add_host_test(magi2_host_spec tests/cpu/models/magi2_host_spec.cpp tela_magi2_spec)
   target_compile_definitions(test_magi2_host_spec PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
+  tela_add_host_test(magi2_window tests/cpu/models/magi2_window.cpp tela_magi2_spec)
   tela_add_host_test(magi2_turbo_vaed_streaming_spec tests/cpu/models/magi2_turbo_vaed_streaming_spec.cpp tela_magi2_spec)
   tela_add_host_test(magi2_refmod tests/cpu/models/magi2_refmod.cpp tela_magi2_spec tela_spec_host)
   tela_add_host_test(magi2_tier_stream_tsan tests/cpu/models/magi2_tier_stream_tsan.cpp tela_magi2_spec MT RUN_SERIAL)
@@ -1428,6 +1431,7 @@ if(TELA_TESTS)
   tela_add_test(l0 magi2_turbo_vaed_oracle tests/l0/magi2_turbo_vaed_oracle.cpp tela_magi2 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_turbo_vaed_streaming tests/l0/magi2_turbo_vaed_streaming.cpp tela_magi2 tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 magi2_lifecycle_and_lora tests/l0/magi2_lifecycle_and_lora.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
+  tela_add_test(l0 magi2_window_lifecycle tests/l0/magi2_window_lifecycle.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 magi2_observer_resume_hessian tests/l0/magi2_observer_resume_hessian.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 magi2_refmod_lifecycle tests/l0/magi2_refmod_lifecycle.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 magi2_cache_and_plan_oracle tests/l0/magi2_cache_and_plan_oracle.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)

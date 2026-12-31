@@ -3,6 +3,7 @@
 #include "models/common/guidance.h"
 #include "models/common/refmod.h"
 #include "models/common/sampler.h"
+#include "models/common/window.h"
 #include "models/magi2/prompt.h"
 #include "models/magi2/schedule.h"
 #include "plan/layout.h"
@@ -77,6 +78,7 @@ struct RefSpec {
   std::filesystem::path path;
   RefFitMode fit_mode = RefFitMode::none;
   double megapixels = 0.0;
+  std::uint64_t window_mask = 0;
 };
 
 struct FamilyExtras {
@@ -115,6 +117,11 @@ struct FamilyExtras {
   bool has_explicit_seconds = false;
   bool enable_tier1 = true;
   plan::Settings attention{};
+  int window_frames = 0;
+  int window_overlap = 0;
+  bool is_window_rope_global = false;
+  window::Blend window_blend{};
+  float prefix_noise_aug = 0.0f;
 };
 
 struct RequestOptions {
@@ -136,6 +143,10 @@ struct AudioLatentStats {
 inline std::optional<std::size_t> resolve_optional_budget(std::size_t budget_bytes) noexcept {
   return budget_bytes > 0u ? std::optional<std::size_t>(budget_bytes) : std::nullopt;
 }
+
+window::Quantum window_quantum(double fps);
+void validate_window_compat(const FamilyExtras& ex, float eff_cfg_scale, const window::Plan& plan,
+                            const window::Schedule& sched, int steps);
 
 inline plan::Settings reuse_only_settings(const plan::Settings& s) noexcept {
   plan::Settings out = s;

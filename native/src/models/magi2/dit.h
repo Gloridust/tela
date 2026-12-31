@@ -59,6 +59,12 @@ struct ForwardInput {
   int step = 0;
   int steps = 1;
   std::uint64_t skip_layer_mask = 0;
+  bool is_window_rope_global = false;
+  double window_rope_origin = 0.0;
+  int pin_video_begin = 0;
+  int pin_video_end = 0;
+  int pin_audio_begin = 0;
+  int pin_audio_end = 0;
 };
 
 struct GraphKey {
@@ -99,6 +105,12 @@ struct GraphKey {
   int moe_token_chunk = 0;
   std::uintptr_t stream_ptr = 0;
   std::uint64_t skip_layer_mask = 0;
+  bool is_window_rope_global = false;
+  std::uint64_t window_rope_origin_bits = 0;
+  int pin_video_begin = 0;
+  int pin_video_end = 0;
+  int pin_audio_begin = 0;
+  int pin_audio_end = 0;
 
   bool operator==(const GraphKey&) const noexcept = default;
 };
@@ -123,6 +135,9 @@ class Dit {
   Dit(const Dit&) = delete;
   Dit& operator=(const Dit&) = delete;
 
+  void prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
+                      const gpu::Profile& profile);
+  void realize_layout(const WorkloadShape& workload, cudaStream_t stream, std::span<const lora::File> loras = {});
   void load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
             const gpu::Profile& profile, cudaStream_t stream, const WorkloadShape* workload = nullptr,
             std::span<const lora::File> loras = {});
@@ -152,6 +167,7 @@ class Dit {
   void forward(const ForwardInput& in, cudaStream_t stream);
 
   bool is_loaded() const noexcept { return loaded_; }
+  bool has_layout() const noexcept { return has_layout_; }
   const Config& config() const noexcept { return weights_.config(); }
   const DitWeights& weights() const noexcept { return weights_; }
   std::size_t vram_bytes() const noexcept;
@@ -209,6 +225,7 @@ class Dit {
                        int reuse_tail_rows = 0) const;
 
   DitWeights weights_;
+  bool has_layout_ = false;
   bool loaded_ = false;
   int device_ = 0;
   gpu::Profile profile_{};

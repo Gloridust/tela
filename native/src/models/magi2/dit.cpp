@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -395,6 +396,7 @@ Dit& Dit::operator=(Dit&& other) noexcept {
   release_all();
   other.clear_ring();
   weights_ = std::move(other.weights_);
+  has_layout_ = std::exchange(other.has_layout_, false);
   loaded_ = std::exchange(other.loaded_, false);
   device_ = other.device_;
   profile_ = other.profile_;
@@ -486,9 +488,8 @@ void Dit::ensure_active_perm(int active_rows, cudaStream_t stream) {
   active_perm_rows_ = active_rows;
 }
 
-void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
-               const gpu::Profile& profile, cudaStream_t stream, const WorkloadShape* workload,
-               std::span<const lora::File> loras) {
+void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
+                         const gpu::Profile& profile) {
   release_all();
   device_ = opts.device;
   profile_ = profile;
@@ -497,30 +498,30 @@ void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOpt
   attn_dev_ = to_attn_device(profile.facts);
   attn_path_ = profile.precision.dense;
   spark_path_ = profile.precision.sparse;
-
-  if (workload == nullptr) {
-    weights_ = DitWeights::load(checkpoint_path, opts, stream);
-    layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
-    ensure_sigma_slot();
-    loaded_ = true;
-    if (!loras.empty()) set_loras(loras, stream);
-    return;
-  }
-
   try {
     weights_ = DitWeights::prepare_layout(checkpoint_path, opts);
     layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
+    has_layout_ = true;
+  } catch (...) {
+    release_all();
+    throw;
+  }
+}
+
+void Dit::realize_layout(const WorkloadShape& workload, cudaStream_t stream, std::span<const lora::File> loras) {
+  TELA_CHECK(has_layout_ && !loaded_, "magi2 dit: realize_layout requires an unrealized prepared layout");
+  try {
     loaded_ = true;
     if (!loras.empty()) set_loras(loras, stream);
 
     std::size_t measured_scratch = scratch_bytes_for_chunk(
-        workload->total_rows, workload->valid_rows, workload->sizes, workload->spark_enabled, k_min_moe_token_chunk,
-        workload->reuse_tail_rows, workload->qkv_chunk);
-    if (workload->uncond_total_rows > 0) {
+        workload.total_rows, workload.valid_rows, workload.sizes, workload.spark_enabled, k_min_moe_token_chunk,
+        workload.reuse_tail_rows, workload.qkv_chunk);
+    if (workload.uncond_total_rows > 0) {
       measured_scratch = std::max(
           measured_scratch,
-          scratch_bytes_for_chunk(workload->uncond_total_rows, workload->uncond_total_rows, workload->uncond_sizes,
-                                  workload->spark_enabled, k_min_moe_token_chunk, 0, workload->qkv_chunk));
+          scratch_bytes_for_chunk(workload.uncond_total_rows, workload.uncond_total_rows, workload.uncond_sizes,
+                                  workload.spark_enabled, k_min_moe_token_chunk, 0, workload.qkv_chunk));
     }
     const std::size_t min_ring = weights_.estimate_min_ring_bytes(measured_scratch);
     const std::size_t work_reserve = checked::add(measured_scratch, min_ring);
@@ -530,6 +531,30 @@ void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOpt
     release_all();
     throw;
   }
+}
+
+void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
+               const gpu::Profile& profile, cudaStream_t stream, const WorkloadShape* workload,
+               std::span<const lora::File> loras) {
+  if (workload != nullptr) {
+    prepare_layout(checkpoint_path, opts, profile);
+    realize_layout(*workload, stream, loras);
+    return;
+  }
+  release_all();
+  device_ = opts.device;
+  profile_ = profile;
+  seppia_facts_ = gpu::to_seppia_facts(profile.facts);
+  moe_cfg_ = gpu::to_moe_config(profile.facts);
+  attn_dev_ = to_attn_device(profile.facts);
+  attn_path_ = profile.precision.dense;
+  spark_path_ = profile.precision.sparse;
+  weights_ = DitWeights::load(checkpoint_path, opts, stream);
+  layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
+  ensure_sigma_slot();
+  has_layout_ = true;
+  loaded_ = true;
+  if (!loras.empty()) set_loras(loras, stream);
 }
 
 void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
@@ -671,6 +696,7 @@ void Dit::release_vram(cudaStream_t stream) noexcept {
   release_arenas();
   weights_.release_all();
   layer_loras_.clear();
+  has_layout_ = false;
   loaded_ = false;
 }
 
@@ -735,12 +761,20 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.moe_token_chunk = moe_token_chunk_;
   k.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   k.skip_layer_mask = in.skip_layer_mask;
+  k.is_window_rope_global = in.is_window_rope_global;
+  const double eff_origin =
+      (in.is_window_rope_global && in.window_rope_origin != 0.0) ? in.window_rope_origin : 0.0;
+  k.window_rope_origin_bits = std::bit_cast<std::uint64_t>(eff_origin);
+  k.pin_video_begin = in.pin_video_begin;
+  k.pin_video_end = in.pin_video_end;
+  k.pin_audio_begin = in.pin_audio_begin;
+  k.pin_audio_end = in.pin_audio_end;
   return k;
 }
 
 std::size_t Dit::scratch_bytes_for_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
                                          int moe_chunk, int reuse_tail_rows, int qkv_chunk) const {
-  TELA_CHECK(loaded_, "magi2 dit: scratch_bytes called before load");
+  TELA_CHECK(loaded_ || has_layout_, "magi2 dit: scratch_bytes called before load");
   ForwardInput dummy{};
   dummy.total_rows = total_rows;
   dummy.valid_rows = valid_rows;
@@ -769,6 +803,11 @@ std::size_t Dit::ring_bytes() const noexcept {
 
 std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
                                         int reuse_tail_rows, int qkv_chunk) const {
+  if (!loaded_ && has_layout_) {
+    const std::size_t measured_scratch = scratch_bytes_for_chunk(
+        total_rows, valid_rows, sizes, spark_enabled, k_min_moe_token_chunk, reuse_tail_rows, qkv_chunk);
+    return checked::add(measured_scratch, weights_.estimate_min_ring_bytes(measured_scratch));
+  }
   const int chosen_chunk =
       compute_moe_token_chunk(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
   const std::size_t need_s =

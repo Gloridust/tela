@@ -55,7 +55,7 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
     const std::size_t vae_ws = enc_vae->frame_scratch_bytes(h, w, enc_tile);
     const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
     const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat1_bytes, 256u));
-    ensure_arena(codec_arena, checked::add(o_ws, checked::round_up(vae_ws, 256u)));
+    codec_arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
     auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));
     auto* d_lat1 = reinterpret_cast<float*>(codec_arena.at(o_lat));
     void* d_ws = codec_arena.at(o_ws);
@@ -87,7 +87,7 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
     const std::size_t vae_ws = enc_vae->scratch_bytes(n_frames, h, w, false, enc_tile);
     const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
     const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-    ensure_arena(codec_arena, checked::add(o_ws, checked::round_up(vae_ws, 256u)));
+    codec_arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
     auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));
     auto* d_lat = reinterpret_cast<float*>(codec_arena.at(o_lat));
     void* d_ws = codec_arena.at(o_ws);
@@ -254,7 +254,7 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
       const std::size_t vae_ws = enc_vae->scratch_bytes(pv.frames, pv.height, pv.width, false, enc_tile);
       const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
       const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-      ensure_arena(codec_arena, checked::add(o_ws, checked::round_up(vae_ws, 256u)));
+      codec_arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
       auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));
       auto* d_lat = reinterpret_cast<float*>(codec_arena.at(o_lat));
       void* d_ws = codec_arena.at(o_ws);
@@ -341,7 +341,7 @@ ForcedAudioResult encode_forced_audio(const FamilyExtras& extras, const tela_inp
   const std::size_t ws_bytes = enc_avae->encode_scratch_bytes(target_samples);
   const std::size_t o_lat = checked::round_up(pcm_bytes, 256u);
   const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-  ensure_arena(codec_arena, checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
+  codec_arena.ensure(checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
   auto* d_pcm = reinterpret_cast<float*>(codec_arena.at(0));
   auto* d_lat = reinterpret_cast<float*>(codec_arena.at(o_lat));
   void* d_ws = codec_arena.at(o_ws);

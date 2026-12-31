@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/checked.h"
 #include "core/sha256.h"
 
 #include <algorithm>
@@ -294,12 +295,16 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
                                                       int text_len, const RefCoordSpecs& refs = {}, int pad_rows = 0,
                                                       int stride = k_vae_temporal_stride,
                                                       double audio_latent_fps = k_audio_latent_fps_rope,
-                                                      double time_pos_fps = k_time_pos_fps) {
+                                                      double time_pos_fps = k_time_pos_fps,
+                                                      double target_time_offset_sec = 0.0) {
   const int T = video_grid[0];
   const int H = video_grid[1];
   const int W = video_grid[2];
   if (T < 1 || H < 1 || W < 1 || audio_len < 0 || text_len < 0 || pad_rows < 0) {
     throw std::invalid_argument("magi2 coords: invalid grid or sequence lengths");
+  }
+  if (!std::isfinite(target_time_offset_sec) || target_time_offset_sec < 0.0) {
+    throw std::invalid_argument("magi2 coords: target_time_offset_sec must be finite and >= 0");
   }
   if (refs.audio_lengths.size() != refs.audio_parents.size()) {
     throw std::invalid_argument("magi2 coords: audio_lengths/audio_parents mismatch");
@@ -307,6 +312,7 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
 
   std::vector<RopeCoord> out;
   const double seconds = std::max(clock_video_seconds(T, fps, stride), clock_audio_seconds(audio_len, audio_latent_fps));
+  const double offset_ticks = target_time_offset_sec * time_pos_fps;
   int cursor = 0;
 
   auto append_grid = [&](int gt, int gh, int gw, int rt, int rh, int rw, std::span<const float> t_pos, int group,
@@ -335,11 +341,15 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
     }
   };
 
-  const std::vector<float> vid_t = clock_video_positions(T, fps, seconds, time_pos_fps);
+  std::vector<float> vid_t = clock_video_positions(T, fps, seconds, time_pos_fps);
+  if (offset_ticks > 0.0) {
+    for (float& v : vid_t) v += static_cast<float>(offset_ticks);
+  }
   append_grid(T, H, W, T, H, W, vid_t, cursor++, false);
 
   if (audio_len > 0) {
-    const std::vector<float> aud_t = clock_audio_positions(audio_len, 0.0, seconds, audio_latent_fps, time_pos_fps);
+    const std::vector<float> aud_t =
+        clock_audio_positions(audio_len, offset_ticks, seconds, audio_latent_fps, time_pos_fps);
     append_grid(audio_len, 1, 1, audio_len, 1, 1, aud_t, cursor++, false);
   }
   if (text_len > 0) {
@@ -355,7 +365,7 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
   std::vector<SlotLoc> image_locs(refs.image_hw.size());
   std::vector<SlotLoc> video_locs(refs.video_thw.size());
 
-  double start = (seconds + 1.0) * time_pos_fps;
+  double start = (target_time_offset_sec + seconds + 1.0) * time_pos_fps;
   for (std::size_t k = 0; k < refs.audio_lengths.size(); ++k) {
     if (refs.audio_parents[k] != -1) continue;
     audio_locs[k] = {cursor++, start};
@@ -408,6 +418,103 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
     c.ref_w = 1.0f;
     out.push_back(c);
   }
+  return out;
+}
+
+struct StepArenaSpec {
+  std::size_t vid_elems = 0;
+  std::size_t vid_all_elems = 0;
+  std::size_t aud_elems = 0;
+  std::size_t aud_all_elems = 0;
+  std::size_t v_vid_lat_elems = 0;
+  std::size_t v_aud_lat_elems = 0;
+  std::size_t prefix_aug_vid_elems = 0;
+  std::size_t text_bf16_elems = 0;
+  std::size_t coords_rows = 0;
+  std::size_t max_total_rows = 0;
+  std::size_t plan_state_bytes = 0;
+  std::size_t uncond_text_bf16_elems = 0;
+  std::size_t uncond_rows = 0;
+  std::size_t mask_vid_elems = 0;
+  std::size_t init_clean_vid_elems = 0;
+  std::size_t init_prev_vid_elems = 0;
+  std::size_t mask_aud_elems = 0;
+  std::size_t init_prev_aud_elems = 0;
+};
+
+struct StepArenaLayout {
+  std::size_t vid_lat = 0;
+  std::size_t vid_eval = 0;
+  std::size_t noise_vid = 0;
+  std::size_t carry_mask_vid = 0;
+  std::size_t vid_rows = 0;
+  std::size_t v_vid_rows = 0;
+  std::size_t v_vid_lat = 0;
+  std::size_t aud_lat = 0;
+  std::size_t aud_rows = 0;
+  std::size_t v_aud_rows = 0;
+  std::size_t v_aud_lat = 0;
+  std::size_t text = 0;
+  std::size_t coords = 0;
+  std::size_t raw_t = 0;
+  std::size_t perm = 0;
+  std::size_t inv_perm = 0;
+  std::size_t plan_state = 0;
+  std::size_t uncond_text = 0;
+  std::size_t uncond_coords = 0;
+  std::size_t uncond_perm = 0;
+  std::size_t uncond_inv_perm = 0;
+  std::size_t clean_vid = 0;
+  std::size_t mask_vid = 0;
+  std::size_t init_clean_vid = 0;
+  std::size_t init_prev_vid = 0;
+  std::size_t clean_aud = 0;
+  std::size_t mask_aud = 0;
+  std::size_t init_prev_aud = 0;
+  std::size_t total_bytes = 0;
+};
+
+inline StepArenaLayout plan_step_arena(const StepArenaSpec& s) {
+  constexpr std::size_t k_align = 256u;
+  constexpr std::size_t k_bf16_bytes = sizeof(std::uint16_t);
+  StepArenaLayout out{};
+  std::size_t off = 0;
+  auto take = [&](std::size_t bytes) -> std::size_t {
+    if (bytes == 0u) return 0u;
+    off = checked::round_up(off, k_align);
+    const std::size_t cur = off;
+    off = checked::add(off, bytes);
+    return cur;
+  };
+  out.vid_lat = take(checked::mul(s.vid_elems, sizeof(float)));
+  out.vid_eval = take(checked::mul(s.prefix_aug_vid_elems, sizeof(float)));
+  out.noise_vid = take(checked::mul(s.prefix_aug_vid_elems, sizeof(float)));
+  out.carry_mask_vid = take(checked::mul(s.prefix_aug_vid_elems, sizeof(float)));
+  out.vid_rows = take(checked::mul(s.vid_all_elems, sizeof(float)));
+  out.v_vid_rows = take(checked::mul(s.vid_all_elems, sizeof(float)));
+  out.v_vid_lat = take(checked::mul(s.v_vid_lat_elems, sizeof(float)));
+  out.aud_lat = take(checked::mul(s.aud_elems, sizeof(float)));
+  out.aud_rows = take(checked::mul(s.aud_all_elems, sizeof(float)));
+  out.v_aud_rows = take(checked::mul(s.aud_all_elems, sizeof(float)));
+  out.v_aud_lat = take(checked::mul(s.v_aud_lat_elems, sizeof(float)));
+  out.text = take(checked::mul(s.text_bf16_elems, k_bf16_bytes));
+  out.coords = take(checked::mul(s.coords_rows, sizeof(RopeCoord)));
+  out.raw_t = take(checked::mul(s.max_total_rows, sizeof(float)));
+  out.perm = take(checked::mul(s.coords_rows, sizeof(std::int32_t)));
+  out.inv_perm = take(checked::mul(s.coords_rows, sizeof(std::int32_t)));
+  out.plan_state = take(s.plan_state_bytes);
+  out.uncond_text = take(checked::mul(s.uncond_text_bf16_elems, k_bf16_bytes));
+  out.uncond_coords = take(checked::mul(s.uncond_rows, sizeof(RopeCoord)));
+  out.uncond_perm = take(checked::mul(s.uncond_rows, sizeof(std::int32_t)));
+  out.uncond_inv_perm = take(checked::mul(s.uncond_rows, sizeof(std::int32_t)));
+  out.clean_vid = take(checked::mul(s.mask_vid_elems, sizeof(float)));
+  out.mask_vid = take(checked::mul(s.mask_vid_elems, sizeof(float)));
+  out.init_clean_vid = take(checked::mul(s.init_clean_vid_elems, sizeof(float)));
+  out.init_prev_vid = take(checked::mul(s.init_prev_vid_elems, sizeof(float)));
+  out.clean_aud = take(checked::mul(s.mask_aud_elems, sizeof(float)));
+  out.mask_aud = take(checked::mul(s.mask_aud_elems, sizeof(float)));
+  out.init_prev_aud = take(checked::mul(s.init_prev_aud_elems, sizeof(float)));
+  out.total_bytes = checked::round_up(off, k_align);
   return out;
 }
 
