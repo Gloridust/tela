@@ -263,9 +263,10 @@ int pick_realize_moe_chunk(const DitWeights& weights, int device, int total_rows
 
   const std::size_t base_work = vram::sat_add(base_scratch, min_ring);
   const bool fits_fully_resident = (vram::sat_add(total_weights, base_scratch) <= usable);
+  const std::size_t min_resident_piece = (piece_count > 0) ? weights.piece_bytes(0) : 0u;
   const std::size_t extra_budget =
       fits_fully_resident ? vram::sat_sub(usable, vram::sat_add(total_weights, base_scratch))
-                          : std::min(usable / 8u, vram::sat_sub(usable / 2u, base_work));
+                          : vram::sat_sub(usable, vram::sat_add(base_work, min_resident_piece));
   const std::size_t cand = vram::sat_add(static_cast<std::size_t>(k_min_moe_token_chunk), extra_budget / per_tok);
   const std::size_t aligned = (cand / align_step) * align_step;
   return static_cast<int>(std::clamp<std::size_t>(aligned, static_cast<std::size_t>(k_min_moe_token_chunk),
@@ -545,16 +546,6 @@ void Dit::ensure_active_perm(int active_rows, cudaStream_t stream) {
   active_perm_rows_ = active_rows;
 }
 
-WeightLoadOptions with_readahead_reserve(const WeightLoadOptions& opts) noexcept {
-  WeightLoadOptions adj = opts;
-  if (adj.enable_tier1 && adj.host_pin_reserve_bytes == 0u && !adj.host_pin_budget_bytes.has_value()) {
-    const os::HostBudget hb = os::probe_host_budget(false);
-    const std::size_t headroom = std::max(adj.pin_headroom_bytes, os::host_pin_headroom_bytes());
-    adj.host_pin_reserve_bytes = PinnedUploader::readahead_reserve_bytes(hb.avail_bytes, headroom);
-  }
-  return adj;
-}
-
 void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
                          const gpu::Profile& profile) {
   release_all();
@@ -566,7 +557,7 @@ void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const Wei
   attn_path_ = profile.precision.dense;
   spark_path_ = profile.precision.sparse;
   try {
-    weights_ = DitWeights::prepare_layout(checkpoint_path, with_readahead_reserve(opts));
+    weights_ = DitWeights::prepare_layout(checkpoint_path, opts);
     layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
     has_layout_ = true;
   } catch (...) {
@@ -630,7 +621,7 @@ void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOpt
   attn_dev_ = to_attn_device(profile.facts);
   attn_path_ = profile.precision.dense;
   spark_path_ = profile.precision.sparse;
-  weights_ = DitWeights::load(checkpoint_path, with_readahead_reserve(opts), stream);
+  weights_ = DitWeights::load(checkpoint_path, opts, stream);
   layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
   ensure_sigma_slot();
   has_layout_ = true;
@@ -1995,7 +1986,6 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   rkey.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   rkey.post_scratch_bytes = post_b;
   rkey.post_upload_ptr = reinterpret_cast<std::uintptr_t>(post_upload);
-  PinnedUploader::ReadaheadGuard readahead(weights_.uploader(), nullptr);
   try {
     if (ring_ && ring_key_.has_value() && *ring_key_ == rkey) {
       ring_->reset(stream);
@@ -2006,11 +1996,12 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
                                      post_scratch, post_b);
       ring_key_ = rkey;
     }
-    if (weights_.uploader() != nullptr) weights_.uploader()->start_readahead(sp);
+    PinnedUploader::ReadaheadGuard readahead(weights_.uploader(), &sp);
     ring_->prefetch();
     nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
     execute_forward(ctx, in, ring_.get(), stream, moe_token_chunk_);
   } catch (...) {
+    if (weights_.uploader() != nullptr) weights_.uploader()->stop_readahead();
     clear_ring();
     gpu::drain_teardown(stream);
     throw;

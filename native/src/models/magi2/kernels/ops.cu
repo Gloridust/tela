@@ -1620,46 +1620,42 @@ void add_bias_f32_to_bf16(const float* src, const float* bias, __nv_bfloat16* ds
   CUDA_CHECK(cudaGetLastError());
 }
 
-void transpose_moe_heads_to_hsd_bf16(const __nv_bfloat16* src_shd, __nv_bfloat16* dst_hsd, int rows, int num_heads,
-                                     int d_head, cudaStream_t stream) {
+namespace {
+
+template <bool ToHsd>
+void launch_transpose_moe_heads_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int num_heads, int d_head,
+                                     const char* tag, cudaStream_t stream) {
   if (rows == 0) return;
-  TELA_CHECK(src_shd != nullptr && dst_hsd != nullptr, "magi2::ops::transpose_moe_heads_to_hsd_bf16: null pointer");
-  TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0, "magi2::ops::transpose_moe_heads_to_hsd_bf16: invalid dims");
+  TELA_CHECK(src != nullptr && dst != nullptr, std::string(tag) + ": null pointer");
+  TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0, std::string(tag) + ": invalid dims");
   const std::size_t bytes =
       std::size_t(rows) * std::size_t(num_heads) * std::size_t(d_head) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!overlaps(dst_hsd, bytes, src_shd, bytes), "magi2::ops::transpose_moe_heads_to_hsd_bf16: buffer overlap");
-  if ((d_head & 7) == 0 && is_aligned16(src_shd) && is_aligned16(dst_hsd)) {
+  TELA_CHECK(!overlaps(dst, bytes, src, bytes), std::string(tag) + ": buffer overlap");
+  if ((d_head & 7) == 0 && is_aligned16(src) && is_aligned16(dst)) {
     const int vec_d = d_head >> 3;
     const std::size_t total = std::size_t(rows) * std::size_t(num_heads) * std::size_t(vec_d);
-    transpose_moe_heads_kernel<uint4, true><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        reinterpret_cast<const uint4*>(src_shd), reinterpret_cast<uint4*>(dst_hsd), rows, num_heads, vec_d);
+    transpose_moe_heads_kernel<uint4, ToHsd><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(src), reinterpret_cast<uint4*>(dst), rows, num_heads, vec_d);
   } else {
     const std::size_t total = std::size_t(rows) * std::size_t(num_heads) * std::size_t(d_head);
-    transpose_moe_heads_kernel<__nv_bfloat16, true><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        src_shd, dst_hsd, rows, num_heads, d_head);
+    transpose_moe_heads_kernel<__nv_bfloat16, ToHsd><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        src, dst, rows, num_heads, d_head);
   }
   CUDA_CHECK(cudaGetLastError());
 }
 
+}  // namespace
+
+void transpose_moe_heads_to_hsd_bf16(const __nv_bfloat16* src_shd, __nv_bfloat16* dst_hsd, int rows, int num_heads,
+                                     int d_head, cudaStream_t stream) {
+  launch_transpose_moe_heads_bf16<true>(src_shd, dst_hsd, rows, num_heads, d_head,
+                                        "magi2::ops::transpose_moe_heads_to_hsd_bf16", stream);
+}
+
 void transpose_moe_heads_to_shd_bf16(const __nv_bfloat16* src_hsd, __nv_bfloat16* dst_shd, int rows, int num_heads,
                                      int d_head, cudaStream_t stream) {
-  if (rows == 0) return;
-  TELA_CHECK(src_hsd != nullptr && dst_shd != nullptr, "magi2::ops::transpose_moe_heads_to_shd_bf16: null pointer");
-  TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0, "magi2::ops::transpose_moe_heads_to_shd_bf16: invalid dims");
-  const std::size_t bytes =
-      std::size_t(rows) * std::size_t(num_heads) * std::size_t(d_head) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!overlaps(dst_shd, bytes, src_hsd, bytes), "magi2::ops::transpose_moe_heads_to_shd_bf16: buffer overlap");
-  if ((d_head & 7) == 0 && is_aligned16(src_hsd) && is_aligned16(dst_shd)) {
-    const int vec_d = d_head >> 3;
-    const std::size_t total = std::size_t(rows) * std::size_t(num_heads) * std::size_t(vec_d);
-    transpose_moe_heads_kernel<uint4, false><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        reinterpret_cast<const uint4*>(src_hsd), reinterpret_cast<uint4*>(dst_shd), rows, num_heads, vec_d);
-  } else {
-    const std::size_t total = std::size_t(rows) * std::size_t(num_heads) * std::size_t(d_head);
-    transpose_moe_heads_kernel<__nv_bfloat16, false><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        src_hsd, dst_shd, rows, num_heads, d_head);
-  }
-  CUDA_CHECK(cudaGetLastError());
+  launch_transpose_moe_heads_bf16<false>(src_hsd, dst_shd, rows, num_heads, d_head,
+                                         "magi2::ops::transpose_moe_heads_to_shd_bf16", stream);
 }
 
 void nvfp4_swap_nibbles_inplace(std::uint8_t* data, std::size_t bytes, cudaStream_t stream) {

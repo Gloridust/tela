@@ -1,4 +1,5 @@
 #include "common/test_support.h"
+#include "core/capacity.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
@@ -242,26 +243,20 @@ void test_mt_unaligned_eof_direct_and_exception_unwind() {
 
 void test_readahead_planner_and_lifecycle() {
   constexpr std::size_t k_piece = 400 * MiB;
-  require(PinnedUploader::readahead_reserve_bytes(4096 * MiB, 4096 * MiB) == 0,
-          "zero usable RAM reserves 0 bytes for readahead");
-  require(PinnedUploader::readahead_reserve_bytes(20480 * MiB, 4096 * MiB) == 2048 * MiB,
-          "readahead reserve scales proportionally at 1/8 usable RAM");
-  require(PinnedUploader::readahead_reserve_bytes(65536 * MiB, 4096 * MiB) == 4096 * MiB,
-          "readahead reserve caps cleanly at 4 GiB");
   require(PinnedUploader::plan_readahead_slots(0, 10, 32768 * MiB, 1024 * MiB) == 0,
           "0 piece bytes disables readahead");
   require(PinnedUploader::plan_readahead_slots(k_piece, 1, 32768 * MiB, 1024 * MiB) == 0,
           "single piece disables readahead");
   require(PinnedUploader::plan_readahead_slots(k_piece, 10, 1024 * MiB, 1024 * MiB) == 0,
           "zero usable RAM disables readahead");
-  require(PinnedUploader::plan_readahead_slots(k_piece, 10, 1100 * MiB, 0) == 2,
+  require(PinnedUploader::plan_readahead_slots(k_piece, 10, 810 * MiB, 0) == 2,
           "tight RAM scales down to 2 readahead slots");
   require(PinnedUploader::plan_readahead_slots(k_piece, 10, 40960 * MiB, 2048 * MiB) ==
               PinnedUploader::k_max_readahead_slots,
           "plenty of RAM caps at k_max_readahead_slots");
   require(PinnedUploader::plan_readahead_slots(k_piece, 5, 40960 * MiB, 2048 * MiB) == 5,
           "piece count caps readahead slots");
-  require(PinnedUploader::plan_readahead_slots(k_piece, 10, 40960 * MiB, 2048 * MiB, 1100 * MiB) == 2,
+  require(PinnedUploader::plan_readahead_slots(k_piece, 10, 40960 * MiB, 2048 * MiB, 2860 * MiB) == 2,
           "ram ledger cap bounds readahead slots");
   require(PinnedUploader::plan_readahead_slots(k_piece, 10, 40960 * MiB, 2048 * MiB, std::size_t{0}) == 0,
           "exhausted ram ledger cap disables readahead");
@@ -273,20 +268,84 @@ void test_readahead_planner_and_lifecycle() {
   write_fixture(path, k_piece_bytes * k_pieces);
   const os::MappedFile mf(path);
 
-  Pieces pieces{};
-  pieces.slot_bytes = k_piece_bytes;
+  Pieces pieces_full{};
+  pieces_full.slot_bytes = k_piece_bytes;
   for (int p = 0; p < k_pieces; ++p) {
     const std::size_t off = static_cast<std::size_t>(p) * k_piece_bytes;
-    pieces.copies.push_back({Copy{mf.data() + off, 0, k_piece_bytes, &mf}});
+    pieces_full.copies.push_back({Copy{mf.data() + off, 0, k_piece_bytes, &mf}});
+  }
+  Pieces pieces_small{};
+  pieces_small.slot_bytes = k_piece_bytes;
+  for (int p = 0; p < 3; ++p) {
+    const std::size_t off = static_cast<std::size_t>(p) * k_piece_bytes;
+    pieces_small.copies.push_back({Copy{mf.data() + off, 0, k_piece_bytes, &mf}});
   }
 
+  auto ram_owned = []() noexcept -> std::size_t {
+    const auto lim = cuda::memory_ledger().inspect({admission::ResourceKind::ram, 0});
+    return lim ? lim->account.owned_bytes : 0;
+  };
+
   PinnedUploader uploader("tsan_readahead", 1 * MiB, 4);
-  for (int pass = 0; pass < 3; ++pass) {
-    PinnedUploader::ReadaheadGuard guard(&uploader, &pieces);
-    require(uploader.readahead_slots() >= 2, "readahead activated with >= 2 slots");
+  const std::size_t ram_base = ram_owned();
+  {
+    PinnedUploader::ReadaheadGuard guard(&uploader, &pieces_full);
+    require(uploader.readahead_slots() == k_pieces, "readahead activated with all 6 slots");
   }
   require(uploader.readahead_slots() == 0, "ReadaheadGuard stops readahead cleanly on scope exit");
+  const std::size_t ram_6 = ram_owned();
+  require(ram_6 >= ram_base + static_cast<std::size_t>(k_pieces) * k_piece_bytes,
+          "readahead slots accounted in RAM ledger");
+  {
+    PinnedUploader::ReadaheadGuard guard(&uploader, &pieces_small);
+    require(uploader.readahead_slots() == 3, "readahead trims excess slots when piece count shrinks");
+  }
+  const std::size_t ram_3 = ram_owned();
+  require(ram_3 < ram_6, "shrinking target_slots trims excess ra_slots_ RAM");
+  uploader.release_gpu();
+  require(uploader.readahead_slots() == 0 && ram_owned() == ram_base,
+          "release_gpu reclaims 100% of readahead RAM ledger");
+
+  constexpr int k_threads = 4;
+  std::barrier sync_point(k_threads);
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> racers;
+  racers.reserve(k_threads);
+  for (int t = 0; t < k_threads; ++t) {
+    racers.emplace_back([&, t] {
+      try {
+        sync_point.arrive_and_wait();
+        std::vector<std::byte> read_dst(64 * 1024);
+        for (int it = 0; it < 20; ++it) {
+          switch ((t + it) & 3) {
+            case 0:
+              uploader.start_readahead((it & 1) ? pieces_full : pieces_small);
+              break;
+            case 1:
+              uploader.stop_readahead();
+              break;
+            case 2:
+              if (it & 1) uploader.release_gpu();
+              else uploader.release_staging();
+              break;
+            default:
+              uploader.read_host(read_dst.data(), ByteSource{mf.data() + 123, read_dst.size(), &mf, 123});
+              for (std::size_t b = 0; b < read_dst.size(); b += 997) {
+                if (read_dst[b] != pattern_byte(123 + b)) failed.store(true, std::memory_order_relaxed);
+              }
+              break;
+          }
+        }
+      } catch (...) {
+        failed.store(true, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& th : racers) th.join();
+  require(!failed.load(), "concurrent start/stop/release_gpu/release_staging/read_host barrier stress clean");
   uploader.release_staging();
+  require(uploader.readahead_slots() == 0 && ram_owned() == ram_base,
+          "final release_staging leaves 0 readahead slots and 0 RAM leak");
 }
 
 }  // namespace
