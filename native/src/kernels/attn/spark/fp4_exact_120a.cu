@@ -87,7 +87,9 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
                                 int video_tokens, int k_stride) {
   __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];
   __shared__ float v_red[4][head_dim];
+  __shared__ float v_sum_red[PvMode == Fp4PvMode::fp4 ? 4 : 1][head_dim];
   __shared__ __align__(16) float scratch[head_dim];
+  __shared__ float qs_s[tile];
   tela::kernels::pdl_wait();
 
   const int h = blockIdx.x, qb = blockIdx.y;
@@ -125,7 +127,7 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
     fp4::store_row_64(q_row, q4, lane);
     if (lane == 0) {
       *reinterpret_cast<uint2*>(q_row + fp4::k_row_bytes) = make_uint2(sf0, sf1);
-      b.q_scale[dst_row] = s2;
+      qs_s[t] = s2;
     }
 
     float v[4];
@@ -155,36 +157,30 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
 
   if (warp < 4) {
 #pragma unroll
-    for (int c = 0; c < 4; ++c) v_red[warp][4 * lane + c] = vtop[c];
+    for (int c = 0; c < 4; ++c) {
+      v_red[warp][4 * lane + c] = vtop[c];
+      if constexpr (PvMode == Fp4PvMode::fp4) v_sum_red[warp][4 * lane + c] = vsum[c];
+    }
   }
   __syncthreads();
   if (warp >= 4) {
 #pragma unroll
-    for (int c = 0; c < 4; ++c) v_red[warp - 4][4 * lane + c] = fmaxf(v_red[warp - 4][4 * lane + c], vtop[c]);
+    for (int c = 0; c < 4; ++c) {
+      v_red[warp - 4][4 * lane + c] = fmaxf(v_red[warp - 4][4 * lane + c], vtop[c]);
+      if constexpr (PvMode == Fp4PvMode::fp4) v_sum_red[warp - 4][4 * lane + c] += vsum[c];
+    }
   }
   __syncthreads();
   if (tid < head_dim) {
     const float peak = fmaxf(fmaxf(v_red[0][tid], v_red[1][tid]), fmaxf(v_red[2][tid], v_red[3][tid]));
     if (peak > b.v_scale[h * head_dim + tid])
       atomicMax(reinterpret_cast<unsigned int*>(&b.v_scale[h * head_dim + tid]), __float_as_uint(peak));
-  }
-
-  if constexpr (PvMode == Fp4PvMode::fp4) {
-    __syncthreads();
-    if (warp < 4) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) v_red[warp][4 * lane + c] = vsum[c];
-    }
-    __syncthreads();
-    if (warp >= 4) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) v_red[warp - 4][4 * lane + c] += vsum[c];
-    }
-    __syncthreads();
-    if (tid < head_dim) {
-      const float sum = v_red[0][tid] + v_red[1][tid] + v_red[2][tid] + v_red[3][tid];
+    if constexpr (PvMode == Fp4PvMode::fp4) {
+      const float sum = v_sum_red[0][tid] + v_sum_red[1][tid] + v_sum_red[2][tid] + v_sum_red[3][tid];
       reinterpret_cast<float*>(b.k_scale)[(std::size_t(h) * tiles + qb) * head_dim + tid] = sum;
     }
+  } else if (tid - head_dim < len) {
+    b.q_scale[std::size_t(h) * rows + t0 + (tid - head_dim)] = qs_s[tid - head_dim];
   }
 
   if (do_k) reduce_warp8_to_pool(v_red, ksum, warp, lane, tid, len, h, qb, k_stride, padded, b.pool_mean);
@@ -225,6 +221,10 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
   using T = SparkFp4Traits<PvMode>;
   __shared__ __align__(16) union {
     __nv_bfloat16 bf16[tile * head_dim];
+    struct {
+      std::uint8_t k4[k_k_bytes];
+      std::uint32_t ks[128];
+    } kbuf;
     std::uint32_t vt8[head_dim * k_vt8_stride];
     std::uint32_t vt4[head_dim * k_vt4_stride];
   } smem;
@@ -316,6 +316,7 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
   for (int w = 0; w < k_gather_warps; ++w) tile_max = fmaxf(tile_max, warp_max[w]);
   const float k_s2 = tile_max > 0.f ? fmaxf(tile_max / fp4::k_s2_denom, 1e-12f) : 0.f;
 
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
   auto* k_tile = reinterpret_cast<std::uint8_t*>(b.k) + (std::size_t(h) * tiles + kb) * k_tile_slot_bytes;
   auto* ks_tile = reinterpret_cast<std::uint32_t*>(k_tile + k_ks_off);
   if (tid == 0) *reinterpret_cast<float*>(k_tile + k_ks2_off) = k_s2;
@@ -326,9 +327,16 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
     const int slot = T::map_slot(s);
     std::uint32_t sf0 = 0u, sf1 = 0u;
     const std::uint16_t q4 = (s < len) ? fp4::quantize_row_128(r_k[it], k_s2, sf0, sf1) : 0u;
-    fp4::store_row_64(k_tile + slot * fp4::k_row_bytes, q4, lane);
-    if (lane == 0) store_ks_packed(ks_tile, slot, (s < len) ? sf0 : 0u, (s < len) ? sf1 : 0u);
+    const std::uint32_t hi = __shfl_xor_sync(0xffffffffu, std::uint32_t(q4), 1);
+    if ((lane & 1) == 0) {
+      *reinterpret_cast<std::uint32_t*>(smem.kbuf.k4 + slot * fp4::k_row_bytes + 2 * lane) =
+          std::uint32_t(q4) | (hi << 16);
+    }
+    if (lane == 0) store_ks_packed(smem.kbuf.ks, slot, (s < len) ? sf0 : 0u, (s < len) ? sf1 : 0u);
   }
+  __syncthreads();
+  l2::st16<l2::Evict::first>(k_tile + tid * 16, reinterpret_cast<const uint4*>(smem.kbuf.k4)[tid], pol);
+  if (tid < 32) l2::st16<l2::Evict::first>(ks_tile + tid * 4, reinterpret_cast<const uint4*>(smem.kbuf.ks)[tid], pol);
   __syncthreads();
 
   for (int i = warp; i < len; i += k_gather_warps) {
@@ -337,8 +345,6 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
         l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
   }
   __syncthreads();
-
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
   if constexpr (PvMode == Fp4PvMode::fp8) {
     const float inv_vs_ch = 1.f / vs_ch;
     constexpr int half_g = tile / 8;
