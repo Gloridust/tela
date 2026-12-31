@@ -1232,6 +1232,7 @@ if(TELA_TESTS)
   tela_add_test(l0 head_group_attn tests/l0/head_group_attn.cu tela_kernels tela_nn tela_lora tela_plan)
   tela_add_test(l0 heap_fold_spill_under_cgroup tests/l0/heap_fold_spill_under_cgroup.cu tela_core tela_memory_plan_host)
   tela_add_test(l0 kernels_gqa_flash tests/l0/kernels_gqa_flash.cu tela_kernels)
+  tela_add_test(l0 kernels_temporal_align tests/l0/kernels_temporal_align.cu tela_kernels tela_h3_dit)
   tela_add_test(l0 kernels_int8_rope tests/l0/kernels_int8_rope.cu tela_kernels)
   tela_add_test(l0 kernels_philox tests/l0/kernels_philox.cu tela_kernels)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
@@ -1285,6 +1286,7 @@ if(TELA_TESTS)
     kernels_linear_w4a8
     kernels_norm
     kernels_spectral
+    kernels_temporal_align
     lora_sigma_gate
     plan_cache_war
     relayvsr_streaming_parity
