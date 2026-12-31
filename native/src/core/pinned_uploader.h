@@ -14,6 +14,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -40,6 +41,7 @@ class PinnedUploader {
   };
 
   static constexpr int k_ring_slots = 4;
+  static constexpr int k_max_readahead_slots = 8;
   static constexpr std::size_t k_default_slot_bytes = std::size_t(32) << 20;
   static constexpr std::size_t k_min_slot_bytes = std::size_t(4) << 20;
   static constexpr std::size_t k_min_chunk_bytes = std::size_t(256) << 10;
@@ -63,6 +65,10 @@ class PinnedUploader {
   static std::vector<StagingOption> plan_staging_options(std::size_t requested_slot_bytes) noexcept;
   static bool should_retry_pin(const PinRetryState& cur, const PinRetryState& last_fail,
                                std::size_t min_ring_bytes) noexcept;
+  static std::size_t readahead_reserve_bytes(std::size_t avail_ram_bytes, std::size_t headroom_bytes) noexcept;
+  static int plan_readahead_slots(std::size_t piece_bytes, std::size_t tier2_piece_count,
+                                  std::size_t avail_ram_bytes, std::size_t headroom_bytes,
+                                  std::optional<std::size_t> ram_cap_remaining_bytes = std::nullopt) noexcept;
   static int default_io_threads(std::size_t slot_bytes = k_default_slot_bytes) noexcept;
 
   class DrainGuard {
@@ -81,6 +87,22 @@ class PinnedUploader {
     gpu::Stream* copy_ = nullptr;
   };
 
+  class ReadaheadGuard {
+   public:
+    explicit ReadaheadGuard(PinnedUploader* uploader, const Pieces* pieces = nullptr)
+        : uploader_(uploader) {
+      if (uploader_ && pieces) uploader_->start_readahead(*pieces);
+    }
+    ~ReadaheadGuard() noexcept {
+      if (uploader_) uploader_->stop_readahead();
+    }
+    ReadaheadGuard(const ReadaheadGuard&) = delete;
+    ReadaheadGuard& operator=(const ReadaheadGuard&) = delete;
+
+   private:
+    PinnedUploader* uploader_ = nullptr;
+  };
+
   explicit PinnedUploader(const char* note_tag = "uploader_unpinned",
                           std::size_t slot_bytes = k_default_slot_bytes,
                           int threads = k_default_threads);
@@ -89,6 +111,8 @@ class PinnedUploader {
   PinnedUploader& operator=(const PinnedUploader&) = delete;
 
   bool prepare_gpu();
+  void start_readahead(const Pieces& pieces);
+  void stop_readahead() noexcept;
   void upload(void* dst_dev, const ByteSource& src, cudaStream_t stream);
   void upload(void* dst_dev, const void* src_host, std::size_t bytes, cudaStream_t stream) {
     upload(dst_dev, ByteSource{static_cast<const std::byte*>(src_host), bytes, nullptr, 0}, stream);
@@ -108,6 +132,8 @@ class PinnedUploader {
   int active_slots() const noexcept { return active_slots_.load(std::memory_order_acquire); }
   std::size_t active_slot_bytes() const noexcept { return active_slot_bytes_.load(std::memory_order_acquire); }
   std::size_t pinned_bytes() const noexcept { return pinned_bytes_.load(std::memory_order_acquire); }
+  int readahead_slots() const noexcept { return readahead_active_slots_.load(std::memory_order_acquire); }  // dead-wiring-ok: test-api
+  std::size_t readahead_hits() const noexcept { return readahead_hits_.load(std::memory_order_acquire); }  // dead-wiring-ok: test-api
   int threads() const noexcept { return threads_; }
 
  private:
@@ -125,8 +151,35 @@ class PinnedUploader {
     std::size_t bytes = 0;
     std::size_t align = 64;
   };
+  struct ReadaheadSpan {
+    const os::MappedFile* file = nullptr;
+    std::size_t span_start = 0;
+    std::size_t span_end = 0;
+    std::size_t aligned_off = 0;
+    std::size_t read_len = 0;
+    std::size_t buf_off = 0;
+    std::size_t align = 16;
+    JobKind kind = JobKind::read_cached;
+  };
+  struct ReadaheadPiece {
+    std::vector<ReadaheadSpan> spans;
+    std::size_t buf_bytes = 0;
+  };
+  struct ReadaheadSlot {
+    std::unique_ptr<Pinned> buf;
+    int piece_idx = -1;
+    bool ready = false;
+    bool failed = false;
+  };
+  struct ReadaheadPin {
+    const std::byte* base = nullptr;
+    const ReadaheadPiece* piece = nullptr;
+    int slot_index = -1;
+    int piece_idx = -1;
+  };
 
-  static FilePlan plan_read(const os::MappedFile* file, std::size_t file_off, std::size_t bytes) noexcept;
+  static FilePlan plan_read(const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
+                            bool bypass_page_cache = false) noexcept;
   bool ensure_gpu();
   std::size_t host_bounce_limit() const noexcept;
   std::byte* ensure_host_bounce();
@@ -147,6 +200,16 @@ class PinnedUploader {
   static void run_slice(const Job& j, int tid, int nthreads);
   void run_job(const Job& job);
   void worker_loop(int tid);
+  void run_readahead_job(const Job& job);
+  void readahead_worker_loop(int tid);
+  void readahead_loop();
+  bool readahead_piece_covers(const ReadaheadPiece& piece, std::span<const DevCopy> copies,
+                              const std::vector<std::size_t>& order) const noexcept;
+  const std::byte* find_readahead_ptr(const ReadaheadPin& pin, const os::MappedFile* file,
+                                      std::size_t file_off, std::size_t bytes) const noexcept;
+  ReadaheadPin try_acquire_readahead(std::span<const DevCopy> copies, const std::vector<std::size_t>& order);
+  void release_readahead(ReadaheadPin& pin) noexcept;
+  void stop_readahead_threads() noexcept;
   void drain_locked() noexcept;
   void release_gpu_locked() noexcept;
   void release_staging_locked() noexcept;
@@ -164,6 +227,8 @@ class PinnedUploader {
   std::atomic<int> active_slots_{0};
   std::atomic<std::size_t> active_slot_bytes_{0};
   std::atomic<std::size_t> pinned_bytes_{0};
+  std::atomic<int> readahead_active_slots_{0};
+  std::atomic<std::size_t> readahead_hits_{0};
   bool init_failed_ = false;
   bool unpinned_noted_ = false;
   PinRetryState last_fail_{};
@@ -181,6 +246,35 @@ class PinnedUploader {
   std::uint64_t gen_ = 0;
   int pending_ = 0;
   bool stop_ = false;
+
+  std::mutex ra_mu_;
+  std::condition_variable ra_cv_prod_;
+  std::condition_variable ra_cv_cons_;
+  std::condition_variable ra_cv_stop_;
+  std::vector<ReadaheadPiece> ra_plan_;
+  std::vector<ReadaheadSlot> ra_slots_;
+  std::size_t ra_slot_cap_bytes_ = 0;
+  int ra_num_slots_ = 0;
+  int ra_head_ = 0;
+  int ra_tail_ = 0;
+  int ra_readers_ = 0;
+  bool ra_active_ = false;
+  bool ra_in_flight_ = false;
+  bool ra_stop_req_ = false;
+  bool ra_shutdown_ = false;
+  std::thread ra_thread_;
+
+  int ra_io_threads_ = 1;
+  std::vector<std::thread> ra_workers_;
+  std::mutex ra_job_mu_;
+  std::condition_variable ra_job_cv_;
+  std::condition_variable ra_job_done_cv_;
+  Job ra_job_{};
+  int ra_job_threads_ = 1;
+  std::exception_ptr ra_job_err_;
+  std::uint64_t ra_job_gen_ = 0;
+  int ra_job_pending_ = 0;
+  bool ra_job_stop_ = false;
 };
 
 }

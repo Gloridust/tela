@@ -354,6 +354,49 @@ void run_download_roundtrip(const std::vector<std::uint8_t>& ref) {
   up.release_staging();
 }
 
+void run_readahead_ring_roundtrip(const fs::path& path, const std::vector<std::uint8_t>& ref) {
+  const os::MappedFile mf(path);
+  constexpr std::size_t k_piece_bytes = std::size_t(8) << 20;
+  constexpr int k_pieces = 8;
+  tela::Pieces pieces{};
+  pieces.slot_bytes = k_piece_bytes;
+  for (int p = 0; p < k_pieces; ++p) {
+    const std::size_t base = static_cast<std::size_t>(p) * k_piece_bytes + 123;
+    const std::size_t half = k_piece_bytes / 2u;
+    pieces.copies.push_back({
+        tela::Copy{mf.data() + base, 0, half, &mf},
+        tela::Copy{mf.data() + base + half, half, k_piece_bytes - half, &mf},
+    });
+  }
+
+  tela::PinnedUploader up("test_core_io_readahead", std::size_t(4) << 20, 4);
+  require(up.prepare_gpu(), "readahead test requires pinned staging");
+  tela::Arena ring_dev;
+  ring_dev.resize(2 * k_piece_bytes);
+  tela::gpu::Stream compute = tela::gpu::Stream::create(true);
+  tela::Ring ring(pieces, 2, ring_dev.at(0), compute.get(), &up);
+  std::vector<std::uint8_t> back(k_piece_bytes, 0);
+
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass > 0) ring.reset(compute.get());
+    tela::PinnedUploader::ReadaheadGuard guard(&up, &pieces);
+    require(up.readahead_slots() >= 2, "readahead active on GPU Ring pass");
+    ring.prefetch();
+    for (int p = 0; p < k_pieces; ++p) {
+      auto lease = ring.lease(p);
+      CUDA_CHECK(cudaMemcpyAsync(back.data(), lease.ptr, k_piece_bytes, cudaMemcpyDeviceToHost, compute.get()));
+      CUDA_CHECK(cudaStreamSynchronize(compute.get()));
+      const std::size_t base = static_cast<std::size_t>(p) * k_piece_bytes + 123;
+      require(std::memcmp(back.data(), ref.data() + base, k_piece_bytes) == 0,
+              "readahead Ring piece bit-exact parity");
+    }
+  }
+  require(up.readahead_hits() == static_cast<std::size_t>(2 * k_pieces),
+          "every readahead Ring piece served from host readahead cache");
+  require(up.readahead_slots() == 0, "readahead stopped after guard scope");
+  up.release_staging();
+}
+
 }
 
 int main() {
@@ -376,6 +419,7 @@ int main() {
       run_parity_case(path, ref, true);
       run_edge_cases(path, ref);
       run_download_roundtrip(ref);
+      run_readahead_ring_roundtrip(path, ref);
 #ifdef _WIN32
       run_partial_upload_retry(path, ref);
       run_cached_retry(path, ref);

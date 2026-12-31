@@ -240,6 +240,55 @@ void test_mt_unaligned_eof_direct_and_exception_unwind() {
   }
 }
 
+void test_readahead_planner_and_lifecycle() {
+  constexpr std::size_t k_piece = 400 * MiB;
+  require(PinnedUploader::readahead_reserve_bytes(4096 * MiB, 4096 * MiB) == 0,
+          "zero usable RAM reserves 0 bytes for readahead");
+  require(PinnedUploader::readahead_reserve_bytes(20480 * MiB, 4096 * MiB) == 2048 * MiB,
+          "readahead reserve scales proportionally at 1/8 usable RAM");
+  require(PinnedUploader::readahead_reserve_bytes(65536 * MiB, 4096 * MiB) == 4096 * MiB,
+          "readahead reserve caps cleanly at 4 GiB");
+  require(PinnedUploader::plan_readahead_slots(0, 10, 32768 * MiB, 1024 * MiB) == 0,
+          "0 piece bytes disables readahead");
+  require(PinnedUploader::plan_readahead_slots(k_piece, 1, 32768 * MiB, 1024 * MiB) == 0,
+          "single piece disables readahead");
+  require(PinnedUploader::plan_readahead_slots(k_piece, 10, 1024 * MiB, 1024 * MiB) == 0,
+          "zero usable RAM disables readahead");
+  require(PinnedUploader::plan_readahead_slots(k_piece, 10, 1100 * MiB, 0) == 2,
+          "tight RAM scales down to 2 readahead slots");
+  require(PinnedUploader::plan_readahead_slots(k_piece, 10, 40960 * MiB, 2048 * MiB) ==
+              PinnedUploader::k_max_readahead_slots,
+          "plenty of RAM caps at k_max_readahead_slots");
+  require(PinnedUploader::plan_readahead_slots(k_piece, 5, 40960 * MiB, 2048 * MiB) == 5,
+          "piece count caps readahead slots");
+  require(PinnedUploader::plan_readahead_slots(k_piece, 10, 40960 * MiB, 2048 * MiB, 1100 * MiB) == 2,
+          "ram ledger cap bounds readahead slots");
+  require(PinnedUploader::plan_readahead_slots(k_piece, 10, 40960 * MiB, 2048 * MiB, std::size_t{0}) == 0,
+          "exhausted ram ledger cap disables readahead");
+
+  check::TempDir dir("pinned_uploader_readahead");
+  const auto path = dir.path() / "fixture_ra.bin";
+  constexpr std::size_t k_piece_bytes = 2 * MiB + 137;
+  constexpr int k_pieces = 6;
+  write_fixture(path, k_piece_bytes * k_pieces);
+  const os::MappedFile mf(path);
+
+  Pieces pieces{};
+  pieces.slot_bytes = k_piece_bytes;
+  for (int p = 0; p < k_pieces; ++p) {
+    const std::size_t off = static_cast<std::size_t>(p) * k_piece_bytes;
+    pieces.copies.push_back({Copy{mf.data() + off, 0, k_piece_bytes, &mf}});
+  }
+
+  PinnedUploader uploader("tsan_readahead", 1 * MiB, 4);
+  for (int pass = 0; pass < 3; ++pass) {
+    PinnedUploader::ReadaheadGuard guard(&uploader, &pieces);
+    require(uploader.readahead_slots() >= 2, "readahead activated with >= 2 slots");
+  }
+  require(uploader.readahead_slots() == 0, "ReadaheadGuard stops readahead cleanly on scope exit");
+  uploader.release_staging();
+}
+
 }  // namespace
 
 int main() {
@@ -248,5 +297,6 @@ int main() {
     test_staging_ring_plan_and_retry_logic();
     test_mt_parallel_direct_large_chunks();
     test_mt_unaligned_eof_direct_and_exception_unwind();
+    test_readahead_planner_and_lifecycle();
   });
 }

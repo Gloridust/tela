@@ -6,6 +6,7 @@
 #include "core/checked.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "gpu/seppia.h"
 #include "kernels/attn/phases.h"
@@ -173,7 +174,8 @@ void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* pr
                          std::array<int, 3> sizes, int s, int hidden, int mhc_dim, __nv_bfloat16* h_post,
                          __nv_bfloat16* h_res, __nv_bfloat16* inp, int token_chunk, cudaStream_t stream) {
   const auto scope = c.scope();
-  const int chunk = std::min(s, token_chunk);
+  constexpr int k_mhc_max_chunk = 65536;
+  const int chunk = std::min(s, std::max(token_chunk, k_mhc_max_chunk));
   auto h_logits = c.alloc<float>(chunk, 24);
   if (c.is_measuring()) return;
 
@@ -213,6 +215,61 @@ std::size_t ring_arena_bytes_sat(std::size_t slot_bytes, int slots, std::size_t 
 std::size_t ring_arena_bytes(std::size_t slot_bytes, int slots, std::size_t post_scratch_bytes) {
   const std::size_t slot_total = checked::mul(slot_bytes, static_cast<std::size_t>(slots));
   return checked::add(checked::round_up(slot_total, k_align), checked::round_up(post_scratch_bytes, k_align));
+}
+
+int pick_realize_moe_chunk(const DitWeights& weights, int device, int total_rows, std::size_t base_scratch,
+                           std::size_t min_ring) noexcept {
+  const Config& cfg = weights.config();
+  if (total_rows <= k_min_moe_token_chunk) return k_min_moe_token_chunk;
+  bool has_moe = false;
+  for (int l = 0; l < cfg.num_layers; ++l) {
+    if (cfg.is_moe_layer(l)) {
+      has_moe = true;
+      break;
+    }
+  }
+  if (!has_moe) return k_min_moe_token_chunk;
+
+  const std::size_t ideal_raw =
+      (std::size_t(4) * 128u * static_cast<std::size_t>(cfg.moe_experts)) /
+      static_cast<std::size_t>(std::max(1, cfg.moe_top_k));
+  const std::size_t align_step = static_cast<std::size_t>(k_moe_token_chunk_align);
+  const std::size_t ideal_aligned = ((ideal_raw + align_step - 1u) / align_step) * align_step;
+  const int max_target = static_cast<int>(std::clamp<std::size_t>(
+      ideal_aligned, static_cast<std::size_t>(k_min_moe_token_chunk),
+      static_cast<std::size_t>(std::min(total_rows, k_max_moe_token_chunk))));
+  if (max_target <= k_min_moe_token_chunk) return k_min_moe_token_chunk;
+
+  std::size_t usable = 0u;
+  try {
+    const auto& explicit_cap = weights.options().vram_budget_bytes;
+    usable = (explicit_cap.has_value() && *explicit_cap > 0u) ? *explicit_cap : vram::usable_bytes(device, 0, 0, 0);
+  } catch (...) {
+    return k_min_moe_token_chunk;
+  }
+
+  std::size_t total_weights = 0u;
+  const int piece_count = weights.piece_count();
+  for (int i = 0; i < piece_count; ++i) {
+    total_weights = vram::sat_add(total_weights, weights.piece_bytes(i));
+  }
+
+  const QuantSummary& qs = weights.quant_summary();
+  const bool w2_asym =
+      (qs.moe_w2_format == WeightFormat::asym_w4a8_int8 || qs.moe_w2_format == WeightFormat::w3a8_int8);
+  const bool has_non_asym_convrot = (!w2_asym && qs.convrot_groupsize == linear::convrot::k_group_size);
+  const std::size_t per_tok = moe_scratch_bytes_per_token(cfg, has_non_asym_convrot);
+  if (per_tok == 0u) return k_min_moe_token_chunk;
+
+  const std::size_t base_work = vram::sat_add(base_scratch, min_ring);
+  const bool fits_fully_resident = (vram::sat_add(total_weights, base_scratch) <= usable);
+  const std::size_t extra_budget =
+      fits_fully_resident ? vram::sat_sub(usable, vram::sat_add(total_weights, base_scratch))
+                          : std::min(usable / 8u, vram::sat_sub(usable / 2u, base_work));
+  const std::size_t cand = vram::sat_add(static_cast<std::size_t>(k_min_moe_token_chunk), extra_budget / per_tok);
+  const std::size_t aligned = (cand / align_step) * align_step;
+  return static_cast<int>(std::clamp<std::size_t>(aligned, static_cast<std::size_t>(k_min_moe_token_chunk),
+                                                  static_cast<std::size_t>(max_target)));
 }
 
 int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratch_growth,
@@ -488,6 +545,16 @@ void Dit::ensure_active_perm(int active_rows, cudaStream_t stream) {
   active_perm_rows_ = active_rows;
 }
 
+WeightLoadOptions with_readahead_reserve(const WeightLoadOptions& opts) noexcept {
+  WeightLoadOptions adj = opts;
+  if (adj.enable_tier1 && adj.host_pin_reserve_bytes == 0u && !adj.host_pin_budget_bytes.has_value()) {
+    const os::HostBudget hb = os::probe_host_budget(false);
+    const std::size_t headroom = std::max(adj.pin_headroom_bytes, os::host_pin_headroom_bytes());
+    adj.host_pin_reserve_bytes = PinnedUploader::readahead_reserve_bytes(hb.avail_bytes, headroom);
+  }
+  return adj;
+}
+
 void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
                          const gpu::Profile& profile) {
   release_all();
@@ -499,7 +566,7 @@ void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const Wei
   attn_path_ = profile.precision.dense;
   spark_path_ = profile.precision.sparse;
   try {
-    weights_ = DitWeights::prepare_layout(checkpoint_path, opts);
+    weights_ = DitWeights::prepare_layout(checkpoint_path, with_readahead_reserve(opts));
     layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
     has_layout_ = true;
   } catch (...) {
@@ -514,16 +581,30 @@ void Dit::realize_layout(const WorkloadShape& workload, cudaStream_t stream, std
     loaded_ = true;
     if (!loras.empty()) set_loras(loras, stream);
 
-    std::size_t measured_scratch = scratch_bytes_for_chunk(
+    std::size_t base_scratch = scratch_bytes_for_chunk(
         workload.total_rows, workload.valid_rows, workload.sizes, workload.spark_enabled, k_min_moe_token_chunk,
         workload.reuse_tail_rows, workload.qkv_chunk);
     if (workload.uncond_total_rows > 0) {
-      measured_scratch = std::max(
-          measured_scratch,
+      base_scratch = std::max(
+          base_scratch,
           scratch_bytes_for_chunk(workload.uncond_total_rows, workload.uncond_total_rows, workload.uncond_sizes,
                                   workload.spark_enabled, k_min_moe_token_chunk, 0, workload.qkv_chunk));
     }
-    const std::size_t min_ring = weights_.estimate_min_ring_bytes(measured_scratch);
+    const std::size_t min_ring = weights_.estimate_min_ring_bytes(base_scratch);
+    const int target_rows = std::max(workload.total_rows, workload.uncond_total_rows);
+    const int target_chunk = pick_realize_moe_chunk(weights_, device_, target_rows, base_scratch, min_ring);
+    std::size_t measured_scratch = base_scratch;
+    if (target_chunk > k_min_moe_token_chunk) {
+      measured_scratch = scratch_bytes_for_chunk(
+          workload.total_rows, workload.valid_rows, workload.sizes, workload.spark_enabled, target_chunk,
+          workload.reuse_tail_rows, workload.qkv_chunk);
+      if (workload.uncond_total_rows > 0) {
+        measured_scratch = std::max(
+            measured_scratch,
+            scratch_bytes_for_chunk(workload.uncond_total_rows, workload.uncond_total_rows, workload.uncond_sizes,
+                                    workload.spark_enabled, target_chunk, 0, workload.qkv_chunk));
+      }
+    }
     const std::size_t work_reserve = checked::add(measured_scratch, min_ring);
     weights_.realize(work_reserve, stream);
     ensure_sigma_slot();
@@ -549,7 +630,7 @@ void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOpt
   attn_dev_ = to_attn_device(profile.facts);
   attn_path_ = profile.precision.dense;
   spark_path_ = profile.precision.sparse;
-  weights_ = DitWeights::load(checkpoint_path, opts, stream);
+  weights_ = DitWeights::load(checkpoint_path, with_readahead_reserve(opts), stream);
   layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
   ensure_sigma_slot();
   has_layout_ = true;
@@ -804,9 +885,16 @@ std::size_t Dit::ring_bytes() const noexcept {
 std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
                                         int reuse_tail_rows, int qkv_chunk) const {
   if (!loaded_ && has_layout_) {
-    const std::size_t measured_scratch = scratch_bytes_for_chunk(
+    const std::size_t base_scratch = scratch_bytes_for_chunk(
         total_rows, valid_rows, sizes, spark_enabled, k_min_moe_token_chunk, reuse_tail_rows, qkv_chunk);
-    return checked::add(measured_scratch, weights_.estimate_min_ring_bytes(measured_scratch));
+    const std::size_t min_ring = weights_.estimate_min_ring_bytes(base_scratch);
+    const int target_chunk = pick_realize_moe_chunk(weights_, device_, total_rows, base_scratch, min_ring);
+    const std::size_t measured_scratch =
+        (target_chunk > k_min_moe_token_chunk)
+            ? scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, target_chunk, reuse_tail_rows,
+                                      qkv_chunk)
+            : base_scratch;
+    return checked::add(measured_scratch, min_ring);
   }
   const int chosen_chunk =
       compute_moe_token_chunk(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
@@ -841,7 +929,12 @@ int Dit::compute_moe_token_chunk(int total_rows, int valid_rows, std::array<int,
   const bool has_non_asym_convrot = (!w2_asym && qs.convrot_groupsize == linear::convrot::k_group_size);
   try {
     const std::size_t explicit_cap = weights_.options().vram_budget_bytes.value_or(0u);
-    const std::size_t ring_growth = vram::sat_sub(ring_bytes(), ring_arena_.capacity());
+    const Pieces& sp = weights_.stream_pieces();
+    const std::size_t min_ring_need =
+        (!sp.copies.empty() && sp.slot_bytes > 0u)
+            ? ring_arena_bytes_sat(sp.slot_bytes, weights_.min_ring_slots(), weights_.post_upload_scratch_bytes())
+            : 0u;
+    const std::size_t ring_growth = vram::sat_sub(min_ring_need, ring_arena_.capacity());
     const std::size_t usable =
         vram::usable_bytes(device_, scratch_arena_.capacity(), explicit_cap, ring_growth);
     const std::size_t base_scratch = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled,
@@ -1183,19 +1276,11 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               const __nv_bfloat16* xc = x_buf.data ? (x_buf.data + std::size_t(r) * hidden) : nullptr;
               run_linear_chunked(c, seppia_facts_, wm, &lf, xc, cnt, qkv_rows, qkv_c.data, sigma_dev, stream,
                                  token_chunk);
-              auto q_mod_c = c.alloc<__nv_bfloat16>(cnt, q_dim);
-              auto k_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
-              auto v_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
               if (!measuring) {
-                tela::magi2::ops::split_qkv_bf16(qkv_c.data, q_mod_c.data, k_mod_c.data, v_mod_c.data, cnt, q_dim,
-                                                 kv_dim, stream);
-                tela::magi2::ops::rms_norm_rope96_scatter_bf16(q_mod_c.data, aw.q_norm + std::size_t(m) * cfg.head_dim,
-                                                               rope.data, eff_perm + r, q_seq.data, cnt, s, cfg.q_heads,
-                                                               cfg.head_dim, k_rms_eps, stream);
-                tela::magi2::ops::rms_norm_rope96_scatter_bf16(k_mod_c.data, aw.k_norm + std::size_t(m) * cfg.head_dim,
-                                                               rope.data, eff_perm + r, k_seq.data, cnt, s,
-                                                               cfg.kv_heads, cfg.head_dim, k_rms_eps, stream);
-                tela::magi2::ops::scatter_rows_bf16(v_mod_c.data, eff_perm + r, v_seq.data, cnt, s, kv_dim, stream);
+                tela::magi2::ops::qkv_norm_rope96_scatter_bf16(
+                    qkv_c.data, aw.q_norm + std::size_t(m) * cfg.head_dim, aw.k_norm + std::size_t(m) * cfg.head_dim,
+                    rope.data, eff_perm + r, q_seq.data, k_seq.data, v_seq.data, cnt, s, cfg.q_heads, cfg.kv_heads,
+                    cfg.head_dim, k_rms_eps, stream);
               }
             }
           };
@@ -1508,12 +1593,15 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         }
 
         auto routed_heads = c.alloc<__nv_bfloat16>(eff_s, mid);
+        if (!measuring) {
+          tela::magi2::ops::transpose_moe_heads_to_hsd_bf16(split_out.data, routed_heads.data, eff_s, cfg.moe_heads,
+                                                            d_head, stream);
+        }
         auto router_idx_all = c.alloc<std::int32_t>(cfg.moe_heads, eff_s * top_k);
         auto router_wts_all = c.alloc<float>(cfg.moe_heads, eff_s * top_k);
         {
           const auto rt_scope = c.scope();
-          const int rt_chunk = std::min(eff_s, moe_chunk_limit);
-          auto x_head = c.alloc<__nv_bfloat16>(rt_chunk, d_head);
+          const int rt_chunk = std::min(eff_s, k_min_moe_token_chunk);
           auto x_head_f32 = c.alloc<float>(rt_chunk, d_head);
           auto logits = c.alloc<float>(rt_chunk, n_exp);
           kmoe::Shape kshape{};
@@ -1527,9 +1615,9 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             for (int h = 0; h < cfg.moe_heads; ++h) {
               for (int r0 = 0; r0 < eff_s; r0 += rt_chunk) {
                 const int cnt = std::min(rt_chunk, eff_s - r0);
-                tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
-                                                        cfg.moe_heads, d_head, h, stream);
-                norm::bf16_to_f32(x_head.data, x_head_f32.data, static_cast<std::size_t>(cnt) * d_head, stream);
+                const __nv_bfloat16* x_head_ptr =
+                    routed_heads.data + (std::size_t(h) * std::size_t(eff_s) + std::size_t(r0)) * std::size_t(d_head);
+                norm::bf16_to_f32(x_head_ptr, x_head_f32.data, static_cast<std::size_t>(cnt) * d_head, stream);
                 run_f32_gemm(mw.router_weight + std::size_t(h) * n_exp * d_head, x_head_f32.data, logits.data, cnt,
                              n_exp, d_head, blas_ws.data, blas_ws.bytes, stream);
                 kmoe::topk(logits.data, mw.router_expert_bias + std::size_t(h) * n_exp, cnt,
@@ -1572,7 +1660,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           auto tiles_d = c.alloc<smoe::TileArgs>(1, max_t);
           auto pair_tok_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
           auto pair_dst_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
-          auto x_head = c.alloc<__nv_bfloat16>(moe_chunk, d_head);
           auto act_d = c.alloc<__nv_bfloat16>(moe_chunk * top_k, e_inter);
 
           smoe::RouteWork swork{};
@@ -1623,20 +1710,22 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   measuring ? nullptr : (router_idx_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k);
               const float* h_wts =
                   measuring ? nullptr : (router_wts_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k);
+              const std::size_t head_tok_off =
+                  (std::size_t(h) * std::size_t(eff_s) + std::size_t(r0)) * std::size_t(d_head);
+              const __nv_bfloat16* x_head_ptr = routed_heads.data ? (routed_heads.data + head_tok_off) : nullptr;
+              __nv_bfloat16* head_out_ptr = split_out.data ? (split_out.data + head_tok_off) : nullptr;
 
               if (!measuring) {
-                tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
-                                                        cfg.moe_heads, d_head, h, stream);
                 smoe::route(h_idx, cnt, swork, stream);
               }
 
               {
                 const auto up_scope = c.scope();
-                const __nv_bfloat16* x_up = x_head.data;
+                const __nv_bfloat16* x_up = x_head_ptr;
                 if (need_w13_rot) {
                   auto x_rot = c.alloc<__nv_bfloat16>(cnt, d_head);
                   if (!measuring) {
-                    linear::convrot::apply_256(x_head.data, x_rot.data, cnt, d_head, stream);
+                    linear::convrot::apply_256(x_head_ptr, x_rot.data, cnt, d_head, stream);
                   }
                   x_up = x_rot.data;
                 }
@@ -1645,7 +1734,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                               : kmoe::all_quant_up_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
                 const nn::Workspace up_ws = c.alloc_ws(up_ws_b);
                 if (!measuring) {
-                  if (cap_active) hessian_capture_->record_moe_w13(l, h, x_head.data, cnt, stream);
+                  if (cap_active) hessian_capture_->record_moe_w13(l, h, x_head_ptr, cnt, stream);
                   if (hoist_w13) {
                     const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
                         cnt, top_k, n_exp, d_head, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
@@ -1661,7 +1750,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               {
                 const auto dn_scope = c.scope();
                 auto down_d = c.alloc<__nv_bfloat16>(cnt * top_k, d_head);
-                auto head_out = c.alloc<__nv_bfloat16>(cnt, d_head);
                 const __nv_bfloat16* act_dn = act_d.data;
                 if (need_w2_rot) {
                   auto act_rot = c.alloc<__nv_bfloat16>(cnt * top_k, e_inter);
@@ -1686,15 +1774,17 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                                                dn_ws.bytes, stream);
                   }
                   smoe::combine(reinterpret_cast<const std::uint16_t*>(down_d.data), h_wts, cnt,
-                                reinterpret_cast<std::uint16_t*>(head_out.data), stream, sshape);
-                  tela::magi2::ops::scatter_moe_head_bf16(head_out.data, routed_heads.data + std::size_t(r0) * mid, cnt,
-                                                          cfg.moe_heads, d_head, h, stream);
+                                reinterpret_cast<std::uint16_t*>(head_out_ptr), stream, sshape);
                 }
               }
             }
             l13.release();
             if (p2 != p13) l2.release();
           }
+        }
+        if (!measuring) {
+          tela::magi2::ops::transpose_moe_heads_to_shd_bf16(split_out.data, routed_heads.data, eff_s, cfg.moe_heads,
+                                                            d_head, stream);
         }
 
         {
@@ -1905,6 +1995,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   rkey.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   rkey.post_scratch_bytes = post_b;
   rkey.post_upload_ptr = reinterpret_cast<std::uintptr_t>(post_upload);
+  PinnedUploader::ReadaheadGuard readahead(weights_.uploader(), nullptr);
   try {
     if (ring_ && ring_key_.has_value() && *ring_key_ == rkey) {
       ring_->reset(stream);
@@ -1915,6 +2006,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
                                      post_scratch, post_b);
       ring_key_ = rkey;
     }
+    if (weights_.uploader() != nullptr) weights_.uploader()->start_readahead(sp);
     ring_->prefetch();
     nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
     execute_forward(ctx, in, ring_.get(), stream, moe_token_chunk_);
